@@ -738,6 +738,11 @@ class MainWindow(FluentWindowBase):
         if export_mod is None:
             self._warn("错误", "未找到 export 模块，exe 打包可能不完整")
             return
+        # 重入保护：导出中再次触发「开始导出」（Enter 快捷键 / 按钮）会并发起第二个
+        # 工作线程，两个 export() 同时写同一个输出目录。按钮在导出期间是禁用的，但
+        # Enter 走 QShortcut，不受按钮禁用态约束，必须在这里挡一道。
+        if self.worker is not None and self.worker.is_alive():
+            return
         try:
             args = self._collect_args()
         except Exception as e:
