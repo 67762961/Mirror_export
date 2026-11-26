@@ -78,6 +78,55 @@ BRAND_COLOR = "#0969da"
 # 按钮/输入框自带焦点样式，不套用这个。
 FOCUS_RING_COLOR = ("#0969da", "#539bf5")
 
+# 「中断导出」按钮：透明底 + 次色描边，与主色的「开始导出」刻意拉开层次
+# （中断只是停下，不是主操作）。Fluent 自带的基础按钮是实心浅灰，跟主按钮并排时
+# 两个都像主操作，所以这里用 setCustomStyleSheet 套深浅两套 QSS。
+INTERRUPT_BTN_COLORS = {
+    "light": {
+        "text": "#57606a",
+        "border": "#d0d7de",
+        "hover": "#f3f4f6",
+        "pressed": "#e7e9ec",
+    },
+    "dark": {
+        "text": "#a8b0ba",
+        "border": "#3f444c",
+        "hover": "#2b2f36",
+        "pressed": "#34383f",
+    },
+}
+
+
+def interrupt_button_qss(dark: bool) -> str:
+    """「中断导出」按钮的 QSS（轮廓次色）。
+
+    disabled 态只把文字与描边一起变淡、底色保持透明：Fluent 的 PushButton 禁用时
+    仍会画自己的底，这里显式覆盖，保证「禁用了却和可点状态长得一样」不会发生
+    （AGENTS.md 里那条硬约束）。
+    """
+    c = INTERRUPT_BTN_COLORS["dark" if dark else "light"]
+    disabled_text = "#6e7681" if dark else "#b1b7be"
+    return f"""
+        QPushButton {{
+            background-color: transparent;
+            color: {c["text"]};
+            border: 1px solid {c["border"]};
+            border-radius: 5px;
+            padding: 0 12px;
+        }}
+        QPushButton:hover {{
+            background-color: {c["hover"]};
+        }}
+        QPushButton:pressed {{
+            background-color: {c["pressed"]};
+        }}
+        QPushButton:disabled {{
+            background-color: transparent;
+            color: {disabled_text};
+            border-color: {c["border"]};
+        }}
+    """
+
 
 def log_font() -> QFont:
     """日志区等宽字体：首选项缺失时自动回落到系统等宽字体。"""

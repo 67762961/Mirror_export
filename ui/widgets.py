@@ -22,6 +22,7 @@ from qfluentwidgets import (
     SpinBox,
     SubtitleLabel,
     isDarkTheme,
+    setCustomStyleSheet,
 )
 
 from gui_core import classify_log_line
@@ -41,6 +42,7 @@ from .theme import (
     PCT_WIDTH,
     ROW_SPACING,
     STAGES_WIDTH,
+    interrupt_button_qss,
     log_color,
     log_font,
 )
@@ -253,9 +255,18 @@ class ProgressPanel(QWidget):
         # 失败时**故意不清零**：进度停在出错处，便于定位卡在哪一步
         self.detail.setText("失败（进度停在出错处）")
 
+    def set_stopped(self) -> None:
+        """用户中断：同样不清零，让人看见断在哪一步（下次重开是增量，不丢已下的资产）。"""
+        self.detail.setText("已中断（进度停在中断处）")
+
 
 class ActionBar(QWidget):
-    """操作栏：开始导出 | 打开输出目录 | 进度四段（顺序与 Tk 版一致）。"""
+    """操作栏：中断导出 | 开始导出 | 打开输出目录 | 进度四段。
+
+    「中断导出」放在「开始导出」左侧、默认禁用，只在导出中可点（见 set_running）。
+    样式用 setCustomStyleSheet 套深浅两套 QSS：一次性 setStyleSheet 会在主题切换时
+    被样式管理器覆盖，按钮会退回 Fluent 默认的实心样式，与主按钮分不出层次。
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -263,14 +274,55 @@ class ActionBar(QWidget):
         self.hBoxLayout.setContentsMargins(0, 0, 0, 0)
         self.hBoxLayout.setSpacing(GAP)
 
+        self.stop_btn = PushButton("中断导出", self)
+        self.stop_btn.setEnabled(False)  # 仅导出中可点
+        self.stop_btn.setToolTip("中止本次导出并回到待机（不会从断点继续，下次重新导出）")
+        setCustomStyleSheet(
+            self.stop_btn,
+            interrupt_button_qss(dark=False),
+            interrupt_button_qss(dark=True),
+        )
+
         self.run_btn = PrimaryPushButton("开始导出", self)
         self.open_btn = PushButton("打开输出目录", self)
         self.open_btn.setEnabled(False)
         self.progress = ProgressPanel(self)
 
+        # 顺序即视觉顺序：中断在最左，主操作其次
+        self.hBoxLayout.addWidget(self.stop_btn)
         self.hBoxLayout.addWidget(self.run_btn)
         self.hBoxLayout.addWidget(self.open_btn)
         self.hBoxLayout.addWidget(self.progress, 1)
+
+    def set_running(self, running: bool) -> None:
+        """把所有「导出中 / 空闲」的按钮状态收敛到一处。
+
+        以前 run_btn 的文案与禁用散在 window.py 的 _start / _poll 三个分支里，加了
+        中断按钮后状态组合变多，再散着写必然分叉。started=False 时中断按钮保持禁用：
+        导出线程还没跑起来就点中断会被 export() 入口的 reset_cancel() 清掉。
+        """
+        self.run_btn.setEnabled(not running)
+        self.run_btn.setText("导出中…" if running else "开始导出")
+        # 中断按钮要等第一行进度到达才启用（见 set_interrupting 的注释），
+        # 这里只在收尾时统一禁用
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setText("中断导出")
+
+    def set_interrupt_ready(self) -> None:
+        """导出真的跑起来了：允许中途打断。
+
+        为什么不在 set_running(True) 里直接启用：export() 入口会调 reset_cancel()
+        清掉过期请求，若在「线程已启动、reset 还没执行」这一瞬间点了中断，请求会被
+        静默清掉、按钮却已经显示「可点」。等到第一条进度（或日志）到达再启用，
+        既避开这个竞态，也天然排除了「还没开始就点」。
+        """
+        if self.run_btn.text() == "导出中…":
+            self.stop_btn.setEnabled(True)
+
+    def set_interrupting(self) -> None:
+        """已发出中断请求：禁用按钮防连点，等线程收尾后由 set_running(False) 复位。"""
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setText("中断中…")
 
 
 class LogPanel(QWidget):
