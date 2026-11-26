@@ -287,10 +287,31 @@ python export.py --repo owner/name --full   # 强制全量
   `data/meta.js` 的兄弟目录时直接采用；否则弹二次确认显示将建在哪，取消则本次不登记
   （勾选状态保留）。枚举父目录失败（只读盘 / 权限受限）按「不像」处理，不让勾选失效。
   该字段随组合保存（`hub`），缺省 `False`；
-- 后台线程调用 `export_mod.export(args)`；
+- 后台线程调用 `export_mod.export(args)`；`_start()` 在起线程**之前**先判
+  `self.worker.is_alive()`：按钮在导出期间是禁用的，但 `Enter` 走 `QShortcut` 不受按钮
+  禁用态约束，不挡这一道就会并发起两个 `export()` 写同一个输出目录（实测复现过）。
 - 用 `queue` + `QTimer`（80ms）轮询消费日志与 `__PROGRESS__`；`_apply_progress` 把机器行交给
   `gui_core.parse_progress()` 解析成四段信息，`overall` 缺失时退回 `done/total`（兼容旧 exporter）。
   `__FAIL__` 保留进度条当前位置不清零，便于定位卡在哪一步。
+- **中断导出（协作式，不是强杀线程）**：
+  - 导出核心持有一个模块级 `threading.Event`。界面点「中断导出」只调 `export.request_cancel()`
+    置位，`export()` 在**检查点**抛 `ExportCancelled` 主动退出。强杀（Python 没有官方 kill）
+    会让 `data/*.js` 写到一半，本项目宁可多等一次在途请求。
+  - **取消异常必须继承 `BaseException` 而不是 `Exception`**：`export.py` 里有 25 处
+    `except Exception`（图片下载、release compare、PR 详情、分支 diff 全在内），
+    继承 `Exception` 会被它们吞成一条 `[warn]` 然后继续跑。`tests/test_export_cancel.py` 守着这条。
+  - **响应延迟的现实上限 = 一次在途请求的超时（`urlopen(timeout=60)`）**，典型 3 秒内。
+    要再压就得持有 socket 引用去 `shutdown()`，复杂度不划算，不做。
+  - 三选一终止行：`__DONE__` / `__STOPPED__` / `__FAIL__`。三者恢复**同一组**控件；
+    中断走 `__STOPPED__`，不写组合快照、不参与失败摘要、不触发完成提示，提示用 `InfoBar.warning`。
+    工作线程里的 `except ExportCancelled` 必须排在 `except BaseException` **之前**。
+  - **静默区**：`cancel_blocked()` 覆盖「写出数据 + `manifest.json` + 总览登记」，期间的中断被
+    忽略（否则会留下「部分 js 是新的、部分还是旧的」混合包）。整段只有几秒。
+  - **中断按钮等第一条 `__PROGRESS__` 到达才启用**：`export()` 入口会 `reset_cancel()` 清掉
+    过期请求，更早点的中断会被静默清掉、按钮却已显示可点（竞态）。
+  - 图片下载的 `assets/.index.json` 写入挪进了 `finally`：被中断时也要落盘，
+    已下好的图下一轮才能命中复用。
+  - 不做断点续传、不做暂停/恢复：重新导出走增量，已下载的资产自然复用。
 - **日志分级与完成提示（PR2）**：
   - 日志行由 `gui_core.classify_log_line()` 归成 `error / warn / cache / success / info`，
     `ui.theme.LOG_COLORS` 给出 light/dark 两套颜色，`LogPanel` 逐行上色。**每一行都显式着色
