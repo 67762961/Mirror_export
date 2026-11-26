@@ -19,11 +19,13 @@ GitHub 只读镜像导出器
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +36,10 @@ from pathlib import Path
 API = "https://api.github.com"
 MAX_RETRIES = 3
 BACKOFF = 2.0
+
+# 轮询取消标志的粒度：所有「本来要睡一会儿」的地方都按这个切片，
+# 保证限流等待（最长 90s）与退避重试都能被中断打断。
+CANCEL_SLICE = 0.2
 
 # release compare 单轮最多保留多少条 commit（与分支 compare 的裁剪口径保持独立可调）
 RELEASE_COMPARE_MAX_COMMITS = 100
@@ -53,6 +59,87 @@ SKIP_DIR_PREFIX = (".git/", "node_modules/", ".venv/", "__pycache__/")
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+# --- 协作式中断 ---
+# 「中断导出」不是强杀线程：界面置位下面的 Event，导出核心在**检查点**主动退出。
+# 强杀（threading.Thread 没有官方 kill）会让文件写到一半，本项目宁可多等一次在途请求。
+#
+# 三条硬约束（改任何检查点前先核对，已同步写进 AGENTS.md）：
+#   1. 取消异常必须继承 BaseException：本文件里有 25 处 `except Exception`（图片下载、
+#      release compare、PR 详情、分支 diff 全在内），继承 Exception 会被这些局部兜底
+#      吞成一条 [warn] 然后继续跑——用户点了中断，进度条却不停。
+#   2. 检查点必须放在循环体内所有 `continue` 之前，与进度上报同一条纪律。
+#   3. 长等待一律走 `_sleep()`，禁止直接 `time.sleep`：限流等待最长 90s，不切片就等于
+#      这 90s 内按钮没反应。
+_CANCEL = threading.Event()
+# 静默区计数：>0 时 check_cancel() 直接返回（用于「写出数据」这类不可打断的收尾段）
+_CANCEL_MUTE = {"depth": 0}
+
+
+class ExportCancelled(BaseException):
+    """用户中断导出。
+
+    **必须**继承 BaseException（不是 Exception）：见上面第 1 条约束。
+    只允许在 `ui/window.py` 的工作线程里收尾，导出核心内部不得捕获。
+    """
+
+
+def request_cancel() -> None:
+    """请求中断当前导出（界面「中断导出」按钮 / 关闭窗口时调用）。"""
+    _CANCEL.set()
+
+
+def reset_cancel() -> None:
+    """清除中断请求。`export()` 入口调用；同一进程内连续导出时必须重置。"""
+    _CANCEL.clear()
+
+
+def cancel_requested() -> bool:
+    """是否已请求中断（静默区内恒为 False，让收尾段能跑完）。"""
+    if _CANCEL_MUTE["depth"] > 0:
+        return False
+    return _CANCEL.is_set()
+
+
+def check_cancel() -> None:
+    """检查点：已请求中断则抛 ExportCancelled，否则立即返回（纳秒级，不必节流）。"""
+    if cancel_requested():
+        raise ExportCancelled("用户中断导出")
+
+
+@contextlib.contextmanager
+def cancel_blocked(reason: str = ""):
+    """静默区：期间的中断请求被忽略，退出时若确有请求则提示一句。
+
+    目前只包「写出数据 + manifest + 总览登记」：这段逐个写 data/*.js，中途断开会留下
+    「部分 js 是新的、部分还是旧的」的混合包（不损坏，但会让人误判导出结果）。
+    整段只有几秒，用户感知不到延迟。
+    """
+    _CANCEL_MUTE["depth"] += 1
+    try:
+        yield
+    finally:
+        _CANCEL_MUTE["depth"] -= 1
+    # 静默期收到的中断不能装作没发生：数据已完整写出，如实告知后正常收尾
+    if _CANCEL.is_set():
+        log(f"  [warn] 中断请求在{reason or '收尾阶段'}被忽略（数据已完整写出）")
+
+
+def _sleep(seconds: float) -> None:
+    """可中断睡眠：按 CANCEL_SLICE 切片，每片先查中断。
+
+    直接替换 `time.sleep`：限流等待（最长 90s）与退避重试都要能被打断，
+    否则点了中断要干等几十秒。
+    """
+    remaining = float(seconds or 0)
+    while remaining > 0:
+        check_cancel()
+        chunk = CANCEL_SLICE if remaining > CANCEL_SLICE else remaining
+        time.sleep(chunk)
+        remaining -= chunk
+    # 最后一个切片期间收到的中断也要生效
+    check_cancel()
 
 
 # --- 阶段表：顺序即执行顺序，权重只影响进度条平滑度，不影响导出行为 ---
@@ -220,6 +307,8 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
 
     last_err = None
     for attempt in range(MAX_RETRIES):
+        # 检查点放在重试循环最开头：每次尝试前都能退出，且不依赖任何分支
+        check_cancel()
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
@@ -229,7 +318,7 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                     wait = max(0, reset - int(time.time())) + 1
                     if wait > 0:
                         log(f"  [rate-limit] 剩余 {remaining}，等待 {wait}s ...")
-                        time.sleep(min(wait, 90))
+                        _sleep(min(wait, 90))
                 body = resp.read()
                 ctype = resp.headers.get("Content-Type", "")
                 if "application/json" in ctype:
@@ -244,17 +333,17 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                 if reset:
                     wait = max(0, int(reset) - int(time.time())) + 1
                     log(f"  [rate-limit] HTTP {e.code}，等待 {wait}s ...")
-                    time.sleep(min(wait, 90))
+                    _sleep(min(wait, 90))
                     continue
             if e.code >= 500:
-                time.sleep(BACKOFF ** attempt)
+                _sleep(BACKOFF ** attempt)
                 continue
             detail = e.read().decode("utf-8", errors="replace")[:300]
             raise RuntimeError(
                 f"HTTP {e.code} for {url}{_http_error_hint(e.code)}: {detail}"
             ) from e
         except urllib.error.URLError as e:
-            time.sleep(BACKOFF ** attempt)
+            _sleep(BACKOFF ** attempt)
             last_err = e
     if last_err is None:
         raise RuntimeError(f"请求失败 {url}: 重试 {MAX_RETRIES} 次仍未成功（未捕获到具体异常）")
@@ -271,6 +360,7 @@ def paginate(url: str, token: str | None, max_items: int, label: str):
     page = 1
     sep = "&" if "?" in url else "?"
     while unlimited or len(items) < max_items:
+        check_cancel()   # 每翻一页检查一次（http_get 内也有，这里是翻页粒度的显式契约）
         u = f"{url}{sep}per_page=100&page={page}"
         batch, _ = http_get(u, token)
         if not batch:
@@ -307,6 +397,7 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
     page = 1
     sep = "&" if "?" in url else "?"
     while True:
+        check_cancel()   # 同上：翻页粒度
         u = f"{url}{sep}per_page=100&page={page}"
         batch, _ = http_get(u, token)
         if not batch:
@@ -556,36 +647,40 @@ def download_repo_images(
     if stage:
         stage_begin(stage, len(candidates))
     throttle = make_throttle(1)
-    for i, t in enumerate(candidates, 1):
-        path = t.get("path") or ""
-        sha = t.get("sha") or ""
-        rel = asset_rel(path)
-        dst = assets_dir / rel
-        if (
-            index.get(path) == sha
-            and dst.exists()
-            and dst.stat().st_size > 0
-        ):
-            n_skip += 1
-            if stage and throttle(stage, i, len(candidates)):
-                progress(stage, i, len(candidates), path)
-            continue
-        try:
-            raw, _ = http_get(t["url"], token, accept="application/vnd.github.raw")
-            data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", errors="replace")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(data)
-            index[path] = sha
-            n_new += 1
-            if stage and throttle(stage, i, len(candidates)):
-                progress(stage, i, len(candidates), path)
-            elif not stage and n_new % 20 == 0:
-                log(f"  图片资源: {n_new}")
-        except Exception as e:
-            log(f"  [warn] 图片 {path} 失败: {e}")
-            if stage and throttle(stage, i, len(candidates)):
-                progress(stage, i, len(candidates), path)
-    save_asset_index(out, index)
+    try:
+        for i, t in enumerate(candidates, 1):
+            check_cancel()   # 放在命中复用的 continue 之前：中断不必等缓存扫描完
+            path = t.get("path") or ""
+            sha = t.get("sha") or ""
+            rel = asset_rel(path)
+            dst = assets_dir / rel
+            if (
+                index.get(path) == sha
+                and dst.exists()
+                and dst.stat().st_size > 0
+            ):
+                n_skip += 1
+                if stage and throttle(stage, i, len(candidates)):
+                    progress(stage, i, len(candidates), path)
+                continue
+            try:
+                raw, _ = http_get(t["url"], token, accept="application/vnd.github.raw")
+                data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", errors="replace")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+                index[path] = sha
+                n_new += 1
+                if stage and throttle(stage, i, len(candidates)):
+                    progress(stage, i, len(candidates), path)
+                elif not stage and n_new % 20 == 0:
+                    log(f"  图片资源: {n_new}")
+            except Exception as e:
+                log(f"  [warn] 图片 {path} 失败: {e}")
+                if stage and throttle(stage, i, len(candidates)):
+                    progress(stage, i, len(candidates), path)
+    finally:
+        # 被中断时也要落盘：已下载的图下一轮才能命中复用，否则全部重下
+        save_asset_index(out, index)
     log(f"  图片资源: 新下 {n_new}, 复用 {n_skip}")
     return n_new, n_skip
 
@@ -685,6 +780,7 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
     req = urllib.request.Request(f"{API}/graphql", data=data, headers=headers, method="POST")
     last_err = None
     for attempt in range(MAX_RETRIES):
+        check_cancel()   # 与 http_get 同口径：每次尝试前可退出
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 body = resp.read()
@@ -700,16 +796,16 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
                     wait = max(0, int(reset) - int(time.time())) + 1
                     if wait > 0:
                         log(f"  [rate-limit] GraphQL HTTP {e.code}，等待 {wait}s ...")
-                        time.sleep(min(wait, 90))
+                        _sleep(min(wait, 90))
                         continue
             if e.code >= 500:
-                time.sleep(BACKOFF ** attempt)
+                _sleep(BACKOFF ** attempt)
                 last_err = e
                 continue
             detail = e.read().decode("utf-8", errors="replace")[:300]
             raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
         except urllib.error.URLError as e:
-            time.sleep(BACKOFF ** attempt)
+            _sleep(BACKOFF ** attempt)
             last_err = e
     raise RuntimeError(f"GraphQL 请求失败: {last_err}")
 
@@ -971,6 +1067,7 @@ def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -
         headers["Authorization"] = f"Bearer {token}"
     last_err = None
     for attempt in range(3):
+        check_cancel()   # 注意：下面的 `except Exception` 接不住 ExportCancelled（BaseException）
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -995,13 +1092,13 @@ def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -
                 return b"".join(chunks), ctype
         except urllib.error.HTTPError as e:
             if e.code >= 500 and attempt < 2:
-                time.sleep(BACKOFF ** attempt)
+                _sleep(BACKOFF ** attempt)
                 last_err = e
                 continue
             raise
         except Exception as e:
             if attempt < 2:
-                time.sleep(1.0 * (attempt + 1))
+                _sleep(1.0 * (attempt + 1))
                 last_err = e
                 continue
             raise RuntimeError(f"下载失败 {url}: {e}") from e
@@ -1046,46 +1143,50 @@ def download_body_images(
     if stage:
         stage_begin(stage, len(targets))
     throttle = make_throttle(1)
-    for i, url in enumerate(targets, 1):
-        # 进度放在循环前部，命中复用 / 失败的也计入，避免停在 99% 不动
-        if stage and throttle(stage, i, len(targets)):
-            progress(stage, i, len(targets), url[:80])
-        # 仓库树内已有 → 直接映射，不重复下载
-        local = resolve_repo_image_url(url, repo, tree_image_paths)
-        if local:
-            image_map[url] = local
-            n_skip += 1
-            continue
-        key = f"ext:{url}"
-        rel = index.get(key) if reuse else None
-        if isinstance(rel, str) and rel:
-            dst = assets_dir / rel
-            if dst.exists() and dst.stat().st_size > 0:
-                image_map[url] = rel
+    try:
+        for i, url in enumerate(targets, 1):
+            check_cancel()   # 同上：命中复用 / 映射的 continue 之前
+            # 进度放在循环前部，命中复用 / 失败的也计入，避免停在 99% 不动
+            if stage and throttle(stage, i, len(targets)):
+                progress(stage, i, len(targets), url[:80])
+            # 仓库树内已有 → 直接映射，不重复下载
+            local = resolve_repo_image_url(url, repo, tree_image_paths)
+            if local:
+                image_map[url] = local
                 n_skip += 1
                 continue
-        fetch_url = aliases.get(url) or url
-        try:
-            data, ctype = fetch_image_bytes(fetch_url, token, max_bytes)
-            if not data:
+            key = f"ext:{url}"
+            rel = index.get(key) if reuse else None
+            if isinstance(rel, str) and rel:
+                dst = assets_dir / rel
+                if dst.exists() and dst.stat().st_size > 0:
+                    image_map[url] = rel
+                    n_skip += 1
+                    continue
+            fetch_url = aliases.get(url) or url
+            try:
+                data, ctype = fetch_image_bytes(fetch_url, token, max_bytes)
+                if not data:
+                    n_fail += 1
+                    continue
+                ext = guess_ext_from_url_ct(fetch_url, ctype) or guess_ext_from_url_ct(url, ctype) or sniff_image_ext(data) or ".png"
+                rel = body_image_rel(url, ext)
+                dst = assets_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+                index[key] = rel
+                image_map[url] = rel
+                n_new += 1
+                if not stage and n_new % 20 == 0:
+                    log(f"  正文图片: {n_new}")
+            except Exception as e:
                 n_fail += 1
-                continue
-            ext = guess_ext_from_url_ct(fetch_url, ctype) or guess_ext_from_url_ct(url, ctype) or sniff_image_ext(data) or ".png"
-            rel = body_image_rel(url, ext)
-            dst = assets_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(data)
-            index[key] = rel
-            image_map[url] = rel
-            n_new += 1
-            if not stage and n_new % 20 == 0:
-                log(f"  正文图片: {n_new}")
-        except Exception as e:
-            n_fail += 1
-            hint = "（已尝试 GraphQL 别名）" if fetch_url != url else ""
-            log(f"  [warn] 正文图片失败 {url[:100]}{hint}: {e}")
+                hint = "（已尝试 GraphQL 别名）" if fetch_url != url else ""
+                log(f"  [warn] 正文图片失败 {url[:100]}{hint}: {e}")
 
-    save_asset_index(out, index)
+    finally:
+        # 被中断时也要落盘：已下载的正文图下一轮才能命中复用
+        save_asset_index(out, index)
     log(f"  正文图片: 新下 {n_new}, 复用 {n_skip}, 失败/跳过 {n_fail}, 映射 {len(image_map)}")
     return image_map, n_new, n_skip, n_fail
 
@@ -1314,6 +1415,9 @@ def export(args) -> Path:
     # 每轮导出都必须重置进度状态：GUI 在同一进程内连续导出多个组合时，
     # 上一轮遗留的 overall=100 会让新一轮首帧直接显示 100%（见 reset_progress）。
     reset_progress()
+    # 同理，上一轮遗留的中断请求必须清掉：否则「中断 → 再点开始导出」会在入口立刻退出。
+    # 放在这里而不是放在界面：避开「线程已启动、用户已点中断」那一瞬的丢失。
+    reset_cancel()
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
     if args.token:
@@ -1455,6 +1559,7 @@ def export(args) -> Path:
     tag_names = [t.get("name") for t in tags if t.get("name")]
     tag_pos = {name: idx for idx, name in enumerate(tag_names)}
     for i, rel in enumerate(releases):
+        check_cancel()
         tag = rel.get("tag_name")
         old = prev_releases.get(tag)
         # 从 body 里抽 #123 关联 PR。这一步只依赖 body（每轮都会重新拉到），
@@ -1640,6 +1745,7 @@ def export(args) -> Path:
     n_commit_iter = 0   # 遍历到的原始条数（含重复/缺 sha），作为进度分子
     for c in raw_commits:
         n_commit_iter += 1
+        check_cancel()   # 必须在进度上报与所有 continue 之前
         # 上报点必须在任何 continue 之前，且分子用「遍历条数」：
         # 分子若用去重后的条数，遇到重复 sha / 缺 sha 时永远小于分母，进度到不了 100%。
         if t_commit("Commit diff", n_commit_iter, len(raw_commits)):
@@ -1684,6 +1790,7 @@ def export(args) -> Path:
     stage_begin("PR 详情", len(raw_prs))
     t_pr = make_throttle(1)
     for i, pr in enumerate(raw_prs, 1):
+        check_cancel()
         num = pr.get("number")
         old = prev_prs.get(num)
         # 进度放在循环最前：命中缓存走 continue 的也会计入，纯增量全命中时进度条照常走完
@@ -1801,6 +1908,7 @@ def export(args) -> Path:
     progress("Issues", 0, len(raw_issues_all), "开始")
     t_issue = make_throttle(1)
     for i, item in enumerate(raw_issues_all, 1):
+        check_cancel()
         num = item.get("number")
         # 同样放在循环前部：命中缓存的 issue 也要计入进度
         if t_issue("Issues", i, len(raw_issues_all)):
@@ -1902,6 +2010,7 @@ def export(args) -> Path:
             log(f"  timeline 待查 {len(need_timeline)} 条（仅缺失项）")
         stage_begin("Issue 关联", len(need_timeline))
         for idx, iss in enumerate(need_timeline, 1):
+            check_cancel()
             n = iss.get("number")
             try:
                 events, _ = http_get(f"{API}/repos/{repo}/issues/{n}/timeline", token)
@@ -1987,6 +2096,7 @@ def export(args) -> Path:
     stage_begin("文件内容", len(text_targets))
     t_text = make_throttle(1)
     for t in tree_kept:
+        check_cancel()
         path = t.get("path") or ""
         typ = t.get("type")
         if typ == "tree":
@@ -2216,6 +2326,7 @@ def export(args) -> Path:
         max_branch_commits = int(getattr(args, "max_branch_commits", 100) or 0)
 
         for i, rb in enumerate(raw_branches, 1):
+            check_cancel()
             name = rb.get("name")
             sha = (rb.get("commit") or {}).get("sha")
             if not name:
@@ -2486,6 +2597,7 @@ def export(args) -> Path:
     stage_begin("分支 diff", len(diff_targets))
     t_bdiff = make_throttle(1)
     for i, node in enumerate(diff_targets, 1):
+        check_cancel()
         sha = node["sha"]
         old = prev_graph_nodes.get(sha)
         if old is not None and _node_has_diff(old):
@@ -2553,29 +2665,33 @@ def export(args) -> Path:
         "graph": graph,
     }
     stage_begin("写出数据", len(writes))
-    for i, (name, payload) in enumerate(writes.items(), 1):
-        p = data_dir / f"{name}.js"
-        p.write_text(js_assign(name, payload), encoding="utf-8")
-        log(f"  {p.name}  {p.stat().st_size / 1024:.1f} KB")
-        progress("写出数据", i, len(writes), p.name)
+    # 收尾静默区：这段逐个写 data/*.js，中途断开会留下「部分 js 是新的、部分还是旧的」
+    # 混合包（不损坏，但会让人误判导出结果）。只有几秒，用户感知不到延迟。
+    # ⚠ 以后新增任何收尾写盘步骤，都必须一并包进这个 cancel_blocked 里。
+    with cancel_blocked("写出数据阶段"):
+        for i, (name, payload) in enumerate(writes.items(), 1):
+            p = data_dir / f"{name}.js"
+            p.write_text(js_assign(name, payload), encoding="utf-8")
+            log(f"  {p.name}  {p.stat().st_size / 1024:.1f} KB")
+            progress("写出数据", i, len(writes), p.name)
 
-    # manifest for index.html script order
-    (data_dir / "manifest.json").write_text(
-        json.dumps(list(writes.keys()), ensure_ascii=False),
-        encoding="utf-8",
-    )
+        # manifest for index.html script order
+        (data_dir / "manifest.json").write_text(
+            json.dumps(list(writes.keys()), ensure_ascii=False),
+            encoding="utf-8",
+        )
 
-    log("")
-    log("完成。请将整个目录拷入内网，双击 index.html 打开。")
-    log(f"  路径: {out.resolve()}")
-
-    # 可选：把本包登记进一个多仓库总览根目录（不传就不做任何事）
-    if hub_root_arg and hub_rel:
-        write_hub_root(Path(hub_root_arg), app_root() / "viewer", hub_rel)
         log("")
-        log("已登记到总览页:")
-        log(f"  入口: {(Path(hub_root_arg) / 'index.html').resolve()}")
-        log(f"  清单: {(Path(hub_root_arg) / 'repos.js').resolve()}（项目名 {hub_rel}）")
+        log("完成。请将整个目录拷入内网，双击 index.html 打开。")
+        log(f"  路径: {out.resolve()}")
+
+        # 可选：把本包登记进一个多仓库总览根目录（不传就不做任何事）
+        if hub_root_arg and hub_rel:
+            write_hub_root(Path(hub_root_arg), app_root() / "viewer", hub_rel)
+            log("")
+            log("已登记到总览页:")
+            log(f"  入口: {(Path(hub_root_arg) / 'index.html').resolve()}")
+            log(f"  清单: {(Path(hub_root_arg) / 'repos.js').resolve()}（项目名 {hub_rel}）")
 
     return out
 
