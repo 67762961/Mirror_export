@@ -853,8 +853,8 @@ class MainWindow(FluentWindowBase):
     def _stop(self) -> None:
         """「中断导出」：请求协作式中断，导出线程在下一个检查点退出。
 
-        **不做强杀**：export.py 只在检查点退出，在途请求（timeout=60）会跑完，
-        所以点了之后最坏等一次请求超时，典型几百毫秒到 3 秒。
+        **不做强杀**：export.py 只在检查点退出。在途的网络请求会被直接放弃
+        （见 export._io_call），所以点下去通常 0.2 秒内就回待机，不需要等请求跑完。
         """
         if export_mod is None or not hasattr(export_mod, "request_cancel"):
             return
@@ -862,8 +862,8 @@ class MainWindow(FluentWindowBase):
             return
         export_mod.request_cancel()
         self.page.action.set_interrupting()
-        self.page.status_label.setText("正在中断…（等待当前请求结束）")
-        self._append_log("已请求中断，等待当前请求结束…")
+        self.page.status_label.setText("正在中断…")
+        self._append_log("已请求中断，正在放弃当前步骤…")
 
     # ---------- 对话框 ----------
     def _ask_text(self, title: str, label: str, text: str = "", placeholder: str = "") -> str | None:
