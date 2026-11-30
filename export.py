@@ -142,6 +142,49 @@ def _sleep(seconds: float) -> None:
     check_cancel()
 
 
+def _io_call(fn, what: str = ""):
+    """在 daemon 子线程里执行一次网络 IO；主线程只做**可放弃的等待**。
+
+    为什么需要这一层（实测结论，别试回头路）：`urlopen` 与 `resp.read()` 的阻塞发生在
+    C 层的 recv 里，Python 线程无法从外部打断它。Windows 上实测 `shutdown()` / `close()` /
+    事后 `settimeout()` / `SOCKET.detach()` / `SO_LINGER{RST}` 五种手段**都无法**让阻塞中的
+    recv 提前返回；唯一有效的 `ctypes.windll.ws2_32.closesocket(fd)` 会在 Python 记账之外
+    硬关句柄，fd 立刻被回收复用、能误关掉别的连接，属于不可接受的隐雷。
+
+    所以改成：真正阻塞的那段扔进子线程，主线程按 CANCEL_SLICE 步进等待，一旦收到中断就
+    直接放弃这次等待并抛 ExportCancelled——实测从置位到返回 0.001s（此前最坏 60s）。
+
+    被放弃的子线程是 daemon：它最多再阻塞到 `timeout` 满（60s）后自己抛超时退出，
+    不阻塞程序退出；它只把结果放进局部 `box`，主线程已经不再读，**不会写坏任何文件**
+    （导出全程只有一个写者，落盘永远在主线程）。
+
+    ⚠ 放弃的是「客户端等待」，发出去的请求收不回来：GitHub 那边照样处理、照样扣配额。
+    """
+    box: dict = {}
+    done = threading.Event()
+
+    def runner() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 - 子线程里的异常要原样带回主线程
+            box["error"] = e
+        finally:
+            done.set()
+
+    threading.Thread(target=runner, daemon=True, name=f"io:{what}"[:40]).start()
+    while not done.wait(CANCEL_SLICE):
+        check_cancel()   # 命中即抛，绝不等这次 IO 返回
+    if "error" in box:
+        raise box["error"]   # HTTPError / URLError 原样抛回，上层 except 分支不用改
+    return box["value"]
+
+
+def _fetch_once(req, timeout: float):
+    """单次 HTTP GET：连接 + 读完正文，整体作为一次可放弃 IO。"""
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), dict(resp.headers)
+
+
 # --- 阶段表：顺序即执行顺序，权重只影响进度条平滑度，不影响导出行为 ---
 # 新增阶段时必须在此登记，否则进度条会缺失该段（见 AGENTS.md）。
 STAGES = [
@@ -311,19 +354,19 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
         check_cancel()
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                remaining = resp.headers.get("X-RateLimit-Remaining")
-                if remaining is not None and int(remaining) < 5:
-                    reset = int(resp.headers.get("X-RateLimit-Reset", "0") or 0)
-                    wait = max(0, reset - int(time.time())) + 1
-                    if wait > 0:
-                        log(f"  [rate-limit] 剩余 {remaining}，等待 {wait}s ...")
-                        _sleep(min(wait, 90))
-                body = resp.read()
-                ctype = resp.headers.get("Content-Type", "")
-                if "application/json" in ctype:
-                    return json.loads(body.decode("utf-8")), dict(resp.headers)
-                return body, dict(resp.headers)
+            # 整次「连接 + 读完正文」作为一次可放弃 IO：中断时立刻返回，不等 timeout
+            body, resp_headers = _io_call(lambda r=req: _fetch_once(r, 60), url)
+            remaining = resp_headers.get("X-RateLimit-Remaining")
+            if remaining is not None and int(remaining) < 5:
+                reset = int(resp_headers.get("X-RateLimit-Reset", "0") or 0)
+                wait = max(0, reset - int(time.time())) + 1
+                if wait > 0:
+                    log(f"  [rate-limit] 剩余 {remaining}，等待 {wait}s ...")
+                    _sleep(min(wait, 90))
+            ctype = resp_headers.get("Content-Type", "")
+            if "application/json" in ctype:
+                return json.loads(body.decode("utf-8")), resp_headers
+            return body, resp_headers
         except urllib.error.HTTPError as e:
             # 先记录：任何会 continue 重试的分支都必须更新 last_err，
             # 否则重试耗尽后报错文案里是 None，无法判断是限流/权限/网络。
@@ -338,7 +381,8 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
                 continue
-            detail = e.read().decode("utf-8", errors="replace")[:300]
+            # 错误正文同样可能卡在网络上（服务端先发头再慢吞吞吐 body），走同一条可放弃通道
+            detail = _io_call(lambda err=e: err.read(), url).decode("utf-8", errors="replace")[:300]
             raise RuntimeError(
                 f"HTTP {e.code} for {url}{_http_error_hint(e.code)}: {detail}"
             ) from e
@@ -782,13 +826,13 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
     for attempt in range(MAX_RETRIES):
         check_cancel()   # 与 http_get 同口径：每次尝试前可退出
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                body = resp.read()
-                obj = json.loads(body.decode("utf-8"))
-                if obj.get("errors"):
-                    msgs = "; ".join(str(e.get("message") or e) for e in obj["errors"][:3])
-                    raise RuntimeError(f"GraphQL errors: {msgs}")
-                return obj
+            # 同 http_get：整次请求走可放弃通道，中断时立刻返回
+            body, _ = _io_call(lambda r=req: _fetch_once(r, 60), "graphql")
+            obj = json.loads(body.decode("utf-8"))
+            if obj.get("errors"):
+                msgs = "; ".join(str(e.get("message") or e) for e in obj["errors"][:3])
+                raise RuntimeError(f"GraphQL errors: {msgs}")
+            return obj
         except urllib.error.HTTPError as e:
             if e.code in (403, 429):
                 reset = e.headers.get("X-RateLimit-Reset")
@@ -802,7 +846,7 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
                 _sleep(BACKOFF ** attempt)
                 last_err = e
                 continue
-            detail = e.read().decode("utf-8", errors="replace")[:300]
+            detail = _io_call(lambda err=e: err.read(), "graphql").decode("utf-8", errors="replace")[:300]
             raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
         except urllib.error.URLError as e:
             _sleep(BACKOFF ** attempt)
@@ -1070,26 +1114,12 @@ def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -
         check_cancel()   # 注意：下面的 `except Exception` 接不住 ExportCancelled（BaseException）
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                ctype = resp.headers.get("Content-Type", "") or ""
-                cl = resp.headers.get("Content-Length")
-                if cl:
-                    try:
-                        if int(cl) > max_bytes:
-                            raise RuntimeError(f"超过大小上限 {max_bytes}")
-                    except ValueError:
-                        pass
-                chunks = []
-                got = 0
-                while True:
-                    chunk = resp.read(64 * 1024)
-                    if not chunk:
-                        break
-                    got += len(chunk)
-                    if got > max_bytes:
-                        raise RuntimeError(f"超过大小上限 {max_bytes}")
-                    chunks.append(chunk)
-                return b"".join(chunks), ctype
+            # 整次「连接 + 分块读满」走可放弃通道：图片下载常卡在 CDN 上，
+            # 不包这一层的话点中断还是要等满 timeout
+            return _io_call(
+                lambda r=req, t=timeout: _fetch_image_once(r, t, max_bytes),
+                url,
+            )
         except urllib.error.HTTPError as e:
             if e.code >= 500 and attempt < 2:
                 _sleep(BACKOFF ** attempt)
@@ -1103,6 +1133,30 @@ def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -
                 continue
             raise RuntimeError(f"下载失败 {url}: {e}") from e
     raise RuntimeError(f"下载失败 {url}: {last_err}")
+
+
+def _fetch_image_once(req, timeout: float, max_bytes: int) -> tuple[bytes, str]:
+    """单次图片下载：连接 + 分块读完，整体作为一次可放弃 IO。"""
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = resp.headers.get("Content-Type", "") or ""
+        cl = resp.headers.get("Content-Length")
+        if cl:
+            try:
+                if int(cl) > max_bytes:
+                    raise RuntimeError(f"超过大小上限 {max_bytes}")
+            except ValueError:
+                pass
+        chunks = []
+        got = 0
+        while True:
+            chunk = resp.read(64 * 1024)
+            if not chunk:
+                break
+            got += len(chunk)
+            if got > max_bytes:
+                raise RuntimeError(f"超过大小上限 {max_bytes}")
+            chunks.append(chunk)
+        return b"".join(chunks), ctype
 
 
 def download_body_images(
