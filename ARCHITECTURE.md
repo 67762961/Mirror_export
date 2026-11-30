@@ -327,6 +327,18 @@ python export.py --repo owner/name --full   # 强制全量
     `ui.theme.LOG_COLORS` 给出 light/dark 两套颜色，`LogPanel` 逐行上色。**每一行都显式着色
     （含 info）**：`QTextDocument` 里新插入的文本会继承前一个字符的字符格式，只给有色行上色会让
     错误红串到后面所有行；用空格式重置又会变成纯黑、深色主题下看不见。
+  - 判定**只看行首语义标记，不做整行关键词匹配**（issue #28）。历史实现末尾有一句
+    `if "失败" in text: return LOG_ERROR`，于是统计行（`正文图片: 新下 0, 复用 5, 失败/跳过 0`）、
+    以及 commit message / PR 标题 / issue 标题里带「失败」二字的内容全被标红；红不红还取决于上游
+    仓库的文案，用户既理解不了也规避不了。现在的判定顺序（顺序即契约）：
+    ① 空行 → info；② 行首 `_ERROR_PREFIXES`（`[错误]` / `[失败]` / `错误：` / `错误:` / `导出失败` /
+    `Traceback (most recent call last)`）→ error；③ traceback 续行（`File "` 开头、`XxxError:` 形式）
+    → error；④ `[缓存] … 失败` → error（写盘失败必须可见）；⑤ 行首 `_WARN_PREFIXES`
+    （`[warn]` / `[警告]` / `[rate-limit]`）→ warn；⑥ 行尾 `（失败）` 后缀（进度 note 的失败标记）
+    → warn；⑦ `[缓存]` → cache；⑧ 命中 `_SUCCESS_HINTS` → success；⑨ 其余 info。
+    第 ⑤ 条**必须**排在所有失败相关规则之前：`export.py` 有 24 处 `[warn]`，其中 16 处是
+    `[warn] … 失败: {e}`，那属于「可继续的降级」，被升级成红字同样是误报。
+    `错误:` 用半角冒号的那一条不能省——`export.py` 的参数校验失败走的就是 `log("错误: …")`。
   - 主题变化（手动切换 + `Theme.AUTO` 跟随系统）都要调 `LogPanel.refresh_colors()` 重刷，
     否则深色底上会留着浅色系颜色。手动切换走 `_toggle_theme`，系统切换走 `qconfig.themeChangedFinished`。
   - `LogPanel._trim()` 截掉头部 1000 行时必须**同步平移 `_spans`**，否则重刷颜色会错位到别的行。

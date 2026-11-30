@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -358,9 +359,20 @@ LOG_CACHE = "cache"
 LOG_SUCCESS = "success"
 LOG_INFO = "info"
 
-_ERROR_PREFIXES = ("[错误]", "[失败]", "错误：", "Traceback (most recent call last)")
-_WARN_PREFIXES = ("[警告]", "[rate-limit]")
+_ERROR_PREFIXES = (
+    "[错误]",
+    "[失败]",
+    "错误：",
+    "错误:",
+    "导出失败",
+    "Traceback (most recent call last)",
+)
+_WARN_PREFIXES = ("[warn]", "[警告]", "[rate-limit]")
 _SUCCESS_HINTS = ("导出完成", "已保存", "已新建组合", "已删除组合", "已重命名组合")
+# 进度 note 的固定失败后缀（`export.py` 的 `progress(..., f"{path}（失败）")`）
+_FAIL_NOTE_SUFFIXES = ("（失败）", "(失败)")
+# traceback 续行里的裸异常行：`ValueError: ...` / `requests.exceptions.HTTPError: ...`
+_EXC_LINE_RE = re.compile(r"^(?:[A-Za-z_][\w.]*)?(?:Error|Exception)\b")
 
 
 def classify_log_line(line: str) -> str:
@@ -369,8 +381,15 @@ def classify_log_line(line: str) -> str:
     导出核心（`export.py`）输出的文案是稳定的中文/英文前缀，这里只做**只读**判定，
     不改任何日志内容 —— 界面着色失败最多是颜色不对，不会影响导出行为。
 
-    判定顺序很重要：`[缓存] ... 保存失败：xxx` 必须落在 error（写盘失败要让用户一眼看到），
-    所以「缓存 + 失败」要在普通缓存提示之前判掉。
+    **判定只看行首语义标记，禁止「整行含关键词」判定**：曾用 `"失败" in text` 兜底，
+    结果统计行（`正文图片: 新下 0, 复用 5, 失败/跳过 0`）、带「失败」二字的 commit message /
+    PR 标题 / issue 标题全被误标红（issue #28）。真失败在日志里都有固定标记，
+    按标记判定即可，不需要也不允许按字面猜。
+
+    判定顺序很重要：
+    1. 行首 error 前缀最先判 —— `[缓存] ... 保存失败：xxx` 要让写盘失败一眼可见；
+    2. `[warn]` 必须排在所有「失败」相关判定之后，否则 `[warn] xx 失败` 会被误升级成 error；
+    3. 进度 note 的 `（失败）` 是**行尾**固定后缀，只认后缀、不认正文里出现。
     """
     text = (line or "").strip()
     if not text:
@@ -379,20 +398,18 @@ def classify_log_line(line: str) -> str:
     if text.startswith(_ERROR_PREFIXES):
         return LOG_ERROR
     # traceback 的续行：`  File "...", line N` / 裸的 `XxxError: ...`
-    stripped = text.lstrip()
-    if stripped.startswith('File "') and stripped is not text:
+    if text.startswith('File "'):
         return LOG_ERROR
-    if stripped.startswith('File "'):
-        return LOG_ERROR
-    if "Error:" in text or "Exception:" in text:
+    if _EXC_LINE_RE.match(text):
         return LOG_ERROR
     # 缓存写盘失败同样属于错误（提示语承诺「已保存」却失败，用户必须看见）
     if text.startswith("[缓存]") and "失败" in text:
         return LOG_ERROR
-    if "失败" in text:
-        return LOG_ERROR
 
     if text.startswith(_WARN_PREFIXES):
+        return LOG_WARN
+    # 进度 note 的失败标记是固定后缀（`data/a.md（失败）`），不是正文里出现「失败」
+    if text.endswith(_FAIL_NOTE_SUFFIXES):
         return LOG_WARN
 
     if text.startswith("[缓存]"):
