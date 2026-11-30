@@ -296,12 +296,22 @@ python export.py --repo owner/name --full   # 强制全量
 - **中断导出（协作式，不是强杀线程）**：
   - 导出核心持有一个模块级 `threading.Event`。界面点「中断导出」只调 `export.request_cancel()`
     置位，`export()` 在**检查点**抛 `ExportCancelled` 主动退出。强杀（Python 没有官方 kill）
-    会让 `data/*.js` 写到一半，本项目宁可多等一次在途请求。
+    会让 `data/*.js` 写到一半，本项目不做。
   - **取消异常必须继承 `BaseException` 而不是 `Exception`**：`export.py` 里有 25 处
     `except Exception`（图片下载、release compare、PR 详情、分支 diff 全在内），
     继承 `Exception` 会被它们吞成一条 `[warn]` 然后继续跑。`tests/test_export_cancel.py` 守着这条。
-  - **响应延迟的现实上限 = 一次在途请求的超时（`urlopen(timeout=60)`）**，典型 3 秒内。
-    要再压就得持有 socket 引用去 `shutdown()`，复杂度不划算，不做。
+  - **在途请求可放弃（`_io_call`）**：`urlopen` 与 `resp.read()` 的阻塞发生在 C 层的 recv 里，
+    Python 线程无法从外部打断。Windows 上实测 `shutdown(SHUT_RDWR)` / `close()` / 事后
+    `settimeout()` / `SO_LINGER{RST}` / `sock.detach()` **五种手段全部无效**（4 秒仍未返回）；
+    唯一有效的 `ctypes closesocket(fd)` 会在 Python 记账之外硬关句柄、fd 回收复用后能误关
+    别的连接，**不可用**。因此改成：把整次「连接 + 读完正文」扔进 daemon 子线程，
+    主线程 `while not done.wait(CANCEL_SLICE): check_cancel()` 步进等待，命中即抛。
+    实测从置位到返回 **30~200ms**（等于 `CANCEL_SLICE`），每次调用额外开销 0.06ms。
+    被放弃的子线程最多再活一个 `timeout`（60s）自灭，只把结果放进局部 box、主线程不再读，
+    所以**不会写坏文件**（导出全程只有一个写者，落盘永远在主线程）。
+    `http_get` / `graphql_post` / `fetch_image_bytes` 三处接入；`HTTPError` 原样抛回，
+    上层 `except` 分支无需改动。**新增网络调用必须同样走这一层**。
+  - 取舍：放弃的是**客户端等待**，发出去的请求收不回来，GitHub 照样处理、照样扣配额。
   - 三选一终止行：`__DONE__` / `__STOPPED__` / `__FAIL__`。三者恢复**同一组**控件；
     中断走 `__STOPPED__`，不写组合快照、不参与失败摘要、不触发完成提示，提示用 `InfoBar.warning`。
     工作线程里的 `except ExportCancelled` 必须排在 `except BaseException` **之前**。
