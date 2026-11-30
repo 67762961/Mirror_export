@@ -35,6 +35,17 @@
 - GUI 工作线程的异常处理必须**兜住 `BaseException`**（不能只 `except Exception`）：`export()` 参数校验失败时走 `sys.exit()`，抛的是 `SystemExit`（`BaseException` 子类），漏接会让 `__DONE__` / `__FAIL__` 都不入队 → 界面永久停在「导出中…」、全部控件禁用，只能重启。`__FAIL__` 与 `__DONE__` 两个分支必须恢复同一组控件（含「打开输出目录」）。
 - 日志分级与提示的约定（改 `LogPanel` / `_poll` 前先读）：级别判定只在 `gui_core.classify_log_line()` 里，配色只在 `ui/theme.LOG_COLORS` 里，界面不得另写一套。① **每一行都要显式着色（含 info）**：`QTextDocument` 新插入的文本会继承前一字符的格式，只给有色行上色会让错误红串到后面所有行；用空格式重置又会变纯黑、深色主题下看不见；② 主题变化（手动切换与 `Theme.AUTO` 跟随系统两条路径）都必须 `LogPanel.refresh_colors()`，否则深色底上留着浅色字；③ `LogPanel._trim()` 裁掉头部行时**必须同步平移 `_spans`**，否则重刷颜色会错位；④ 失败摘要用 `gui_core.summarize_failure()` 且只取**本轮**日志（`_run_log` 每轮 `_start()` 重置），`__FAIL__` 的 `InfoBar.error` 用 `duration=-1` 常驻，`__DONE__` 的 `InfoBar.success` 附「打开输出目录」。
 - 键盘 / Tab / 右键菜单的约定（PR3）：① Tab 顺序必须写在 `ExportPage._setup_tab_order()` 里**显式**排队，Qt 默认按控件**创建顺序**走，会「先跳日志框再跳回按钮」；末尾要 `setTabOrder(order[-1], order[0])` 闭环，否则焦点链挂到内部子部件（实测跳到页面容器 `QWidget`）后焦点丢失。② 焦点链含控件内部子部件（`qt_scrollarea_viewport` 等），测试只能验「关心控件的相对顺序」，**不要**断言「下一个就是某某」。③ 快捷键 `Enter` 导出、`Ctrl+Shift+L` 清日志，一律 `QShortcut` + `WidgetWithChildrenShortcut` 绑在窗口上，**不注册全局热键**；清日志不用 `Ctrl+L`（输入框里那是「选中行」语义）。④ 日志右键菜单项由 `LogPanel` 抛信号（`copyRequested` / `saveRequested` / `clearRequested`），**面板不碰文件系统**，写盘与提示都在控制器。⑤ 空闲文案分两句（`ExportPage.IDLE_TEXT` / `IDLE_NO_PROFILE_TEXT`），删除最后一个组合、清除缓存后必须切回「还没有组合」。
+- **中断导出**的约定（改 `check_cancel` / `_stop` / `__STOPPED__` 前必读，这几条都踩过）：
+  1. **取消异常 `ExportCancelled` 必须继承 `BaseException`，不能是 `Exception` 子类**。`export.py` 里有 25 处 `except Exception`（图片下载、release compare、PR 详情、分支 diff 全在内），继承 `Exception` 会被它们吞成一条 `[warn]` 然后继续跑——用户点了中断、进度条却不停。改这里时先跑 `tests/test_export_cancel.py` 的 `test_not_exception_so_local_handlers_cannot_swallow`。
+  2. **检查点必须放在循环体内所有 `continue` 之前**，与进度上报同一条纪律（上报点被 `continue` 跳过会让阶段到不了 total，检查点被跳过会让该阶段不可中断）。
+  3. **长等待一律走 `_sleep()`，禁止直接 `time.sleep`**：限流等待最长 90s，不切片就等于这 90s 内按钮没反应。
+  4. **「写出数据 + manifest + 总览登记」是静默区**（`cancel_blocked()`），中途断开会留下「部分 js 是新的、部分还是旧的」混合包。以后新增任何收尾写盘步骤，都必须一并包进这个 `cancel_blocked` 里。
+  5. 工作线程里的 `except ExportCancelled` **必须排在 `except BaseException` 之前**，否则中断会走成 `__FAIL__`：界面弹「导出失败」并把 traceback 打一屏。
+  6. 中断按钮**等第一条 `__PROGRESS__` 到达才启用**：`export()` 入口会调 `reset_cancel()` 清掉过期请求，更早点的中断会被静默清掉、按钮却已显示可点。
+  7. **在途请求必须可放弃**：`urlopen` 与 `resp.read()` 的阻塞在 C 层 recv 里，从别的线程打断不了（Windows 上 `shutdown` / `close` / 事后 `settimeout` / `SO_LINGER` / `detach` 实测全部无效；`ctypes closesocket(fd)` 虽有效但会让 fd 复用后误关别的连接，**禁止使用**）。因此所有网络调用必须走 `_io_call()`：IO 在 daemon 子线程里跑，主线程按 `CANCEL_SLICE` 可放弃地等，命中中断立刻抛。实测置位到返回 **30~200ms**。新增任何网络调用时也必须包这一层，否则那一步会退化成「等满 timeout 才响应」。
+  8. 子线程只做「拿字节/拿 JSON」，落盘永远在主线程：主线程放弃后结果直接丢弃，不会出现「中断后还往输出目录写东西」（导出全程只有一个写者）。
+  9. 放弃的是**客户端等待**，请求收不回来：GitHub 那边照样处理、照样扣配额。别把它当成省配额的手段。
+  10. 中断**不写组合快照**、**不参与失败摘要**、**不触发完成提示**；三选一终止行（`__DONE__` / `__STOPPED__` / `__FAIL__`）恢复**同一组**控件。
 - 焦点可见性（PR3 补充修）：**qfluentwidgets 的 `CheckBox.paintEvent()` 不画 hasFocus**，用 Tab 走到勾选框时屏幕上毫无变化、用户不知道焦点在哪。所有勾选框必须用 `ui.widgets.FocusCheckBox`（基类画完后再补一圈**虚线**焦点环，颜色取 `theme.FOCUS_RING_COLOR` 的浅/深两套）。**不要**用「改填充色」表达焦点——勾选框的填充色已经承载「勾选 / 未勾选」语义，会混淆。
 - **主题必须先应用、再写第一条日志**：`LogPanel` 逐行按「写入当时」的主题取色。`MainWindow.__init__` 里 `theme_manager.apply_theme()` 必须排在 `_load_defaults()` / `_append_log()` **之前**，否则启动那几行（`Mirror_export` / 说明 / 分隔线）会用默认配色写死——深色主题下就是黑字黑底、几乎看不见（实测 bug）。
 - 缓存写盘结果必须**如实反馈**：`save_cache()` 返回 bool，调用方（`upsert_profile` 等）据此抛错或提示，**禁止**在写盘失败时仍打印「已保存」——程序放在 Program Files / 只读 U 盘 / 磁盘满时用户会以为参数已持久化，重启后全部丢失。

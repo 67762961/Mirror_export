@@ -212,6 +212,7 @@ class MainWindow(FluentWindowBase):
         page.show_token_check.stateChanged.connect(self._toggle_token_visibility)
         page.theme_btn.clicked.connect(self._toggle_theme)
         page.run_btn.clicked.connect(self._start)
+        page.stop_btn.clicked.connect(self._stop)
         page.open_btn.clicked.connect(self._open_out)
         # 日志右键菜单：面板只抛信号，动作在这里接线（面板不碰文件系统，便于单测）
         page.log.copyRequested.connect(self._copy_log)
@@ -574,6 +575,9 @@ class MainWindow(FluentWindowBase):
             return
         self.page.progress.apply_info(info)
         self.page.status_label.setText(info["status_text"])
+        # 收到第一条进度 = 导出线程已经把 export() 跑起来了（入口的 reset_cancel 已执行过），
+        # 此刻起中断请求才不会被清掉，按钮才敢放开（见 ActionBar.set_interrupt_ready）。
+        self.page.action.set_interrupt_ready()
 
     def _poll(self) -> None:
         try:
@@ -581,8 +585,7 @@ class MainWindow(FluentWindowBase):
                 line = self.q.get_nowait()
                 if line == "__DONE__":
                     self.page.progress.set_done()
-                    self.page.run_btn.setEnabled(True)
-                    self.page.run_btn.setText("开始导出")
+                    self.page.action.set_running(False)
                     self.page.open_btn.setEnabled(True)
                     self._set_profile_btns_state(True)
                     # 导出期间组合按钮被禁用，不可能有并发保存，这里再刷一次下拉
@@ -590,9 +593,18 @@ class MainWindow(FluentWindowBase):
                     self.page.status_label.setText("导出完成")
                     QApplication.beep()
                     self._notify_success()
+                elif line == "__STOPPED__":
+                    # 用户中断：与失败**分开**处理——不弹错误条、不算失败摘要、
+                    # 也不写组合快照（参数在导出期间本就锁定，来源是启动时的快照）。
+                    self.page.progress.set_stopped()
+                    self.page.action.set_running(False)
+                    self.page.open_btn.setEnabled(True)
+                    self._set_profile_btns_state(True)
+                    self._refresh_profile_choices(keep_current=self._current_profile_name())
+                    self.page.status_label.setText("已中断 · 下次重新导出会走增量，已下载的资产会复用")
+                    self._notify_stopped()
                 elif line == "__FAIL__":
-                    self.page.run_btn.setEnabled(True)
-                    self.page.run_btn.setText("开始导出")
+                    self.page.action.set_running(False)
                     # 失败时也要放开「打开输出目录」：输出目录里往往已有部分产物，
                     # 用户需要进去看日志/半成品
                     self.page.open_btn.setEnabled(True)
@@ -636,6 +648,24 @@ class MainWindow(FluentWindowBase):
             parent=self,
             position=InfoBarPosition.TOP,
             duration=-1,
+            isClosable=True,
+        )
+        open_btn = PushButton("打开输出目录", bar)
+        open_btn.clicked.connect(self._open_out)
+        bar.addWidget(open_btn)
+
+    def _notify_stopped(self) -> None:
+        """中断提示条：warning 而非 error（用户主动的操作不是故障），自动消失。
+
+        与失败条一样带「打开输出目录」：输出目录里通常已有半成品，
+        用户往往要确认一下断在哪、拿到了什么。
+        """
+        bar = InfoBar.warning(
+            "已中断导出",
+            "本次导出已停止，没有做断点续传；重新导出会走增量，已下载的资产会复用",
+            parent=self,
+            position=InfoBarPosition.TOP,
+            duration=6000,
             isClosable=True,
         )
         open_btn = PushButton("打开输出目录", bar)
@@ -738,14 +768,18 @@ class MainWindow(FluentWindowBase):
         if export_mod is None:
             self._warn("错误", "未找到 export 模块，exe 打包可能不完整")
             return
+        # 重入保护：导出中再次触发「开始导出」（Enter 快捷键 / 按钮）会并发起第二个
+        # 工作线程，两个 export() 同时写同一个输出目录。按钮在导出期间是禁用的，但
+        # Enter 走 QShortcut，不受按钮禁用态约束，必须在这里挡一道。
+        if self.worker is not None and self.worker.is_alive():
+            return
         try:
             args = self._collect_args()
         except Exception as e:
             self._warn("参数不完整", str(e))
             return
 
-        self.page.run_btn.setEnabled(False)
-        self.page.run_btn.setText("导出中…")
+        self.page.action.set_running(True)
         self.page.open_btn.setEnabled(False)
         self._set_profile_btns_state(False)
         # 清掉上一轮的残留值，四段信息各自归零占位
@@ -788,6 +822,13 @@ class MainWindow(FluentWindowBase):
                     self.q.put("[缓存] 当前未选组合，未保存；可点「另存为…」建一个")
                 self.q.put("__DONE__")
                 finished = True
+            except export_mod.ExportCancelled:
+                # 用户中断：正常收尾，**不报错也不写组合快照**。
+                # 注意顺序：ExportCancelled 继承 BaseException，这个分支必须排在
+                # `except BaseException` 之前，否则中断会被当成导出失败（弹错误条 + traceback）。
+                self.q.put("[中断] 已按请求中止导出")
+                self.q.put("__STOPPED__")
+                finished = True
             except BaseException as e:  # noqa: BLE001 - 必须兜住 SystemExit
                 # SystemExit 的 str() 为空，补一句可读说明，便于定位
                 if isinstance(e, SystemExit):
@@ -808,6 +849,21 @@ class MainWindow(FluentWindowBase):
 
         self.worker = threading.Thread(target=run, daemon=True)
         self.worker.start()
+
+    def _stop(self) -> None:
+        """「中断导出」：请求协作式中断，导出线程在下一个检查点退出。
+
+        **不做强杀**：export.py 只在检查点退出。在途的网络请求会被直接放弃
+        （见 export._io_call），所以点下去通常 0.2 秒内就回待机，不需要等请求跑完。
+        """
+        if export_mod is None or not hasattr(export_mod, "request_cancel"):
+            return
+        if self.worker is None or not self.worker.is_alive():
+            return
+        export_mod.request_cancel()
+        self.page.action.set_interrupting()
+        self.page.status_label.setText("正在中断…")
+        self._append_log("已请求中断，正在放弃当前步骤…")
 
     # ---------- 对话框 ----------
     def _ask_text(self, title: str, label: str, text: str = "", placeholder: str = "") -> str | None:
