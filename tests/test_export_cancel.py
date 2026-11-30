@@ -7,11 +7,14 @@
 1. 取消异常必须继承 BaseException —— 否则会被 25 处 `except Exception` 吞掉；
 2. 检查点必须真的生效，长等待必须切片 —— 否则点了中断要干等几十秒；
 3. 静默区内的中断被忽略，退出后恢复 —— 「写出数据」不能留半新半旧的包。
+4. 在途请求必须可放弃 —— 卡在 recv 里时中断要立刻返回，不是等满 timeout=60。
 """
+import io
 import sys
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -215,6 +218,126 @@ class AssetIndexOnCancelTest(unittest.TestCase):
             ex.download_repo_images("o/r", "t", tree, self.out, stage="")
         # 关键：索引文件仍然被写出（哪怕一条没下成），证明 finally 生效
         self.assertTrue((self.out / "assets" / ".index.json").exists())
+
+
+class AbandonableIOTest(unittest.TestCase):
+    """`_io_call`：卡在 IO 里时中断必须**立刻**返回，而不是等满 timeout。
+
+    这组用例守的是「响应延迟」这条体验契约：60s 超时是服务端的兜底，不是用户的
+    等待上限。实现方式是「IO 扔子线程 + 主线程可放弃地等」，所以这里既验延迟，
+    也要验「不中断时行为不变」和「异常仍原样透传」——三者缺一就会引入回归。
+    """
+
+    def setUp(self):
+        ex.reset_cancel()
+        self._orig_urlopen = urllib.request.urlopen
+
+    def tearDown(self):
+        urllib.request.urlopen = self._orig_urlopen
+        ex.reset_cancel()
+
+    def _poke_after(self, delay):
+        def run():
+            time.sleep(delay)
+            ex.request_cancel()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def test_returns_immediately_when_stuck(self):
+        """IO 卡 30 秒时点中断，应在 CANCEL_SLICE 量级内返回（不是几十秒）。"""
+
+        def stuck():
+            time.sleep(30)
+
+        self._poke_after(0.1)
+        t0 = time.time()
+        with self.assertRaises(ex.ExportCancelled):
+            ex._io_call(stuck, "stuck")
+        elapsed = time.time() - t0
+        self.assertLess(elapsed, 1.5, f"中断用了 {elapsed:.2f}s，可放弃通道没生效")
+
+    def test_returns_value_normally(self):
+        """不中断时，返回值必须原样带回主线程。"""
+        self.assertEqual(ex._io_call(lambda: {"ok": 1}), {"ok": 1})
+
+    def test_exception_passed_through(self):
+        """子线程里的异常必须原样抛回主线程——上层 except HTTPError 才能兜住。"""
+
+        class Boom(RuntimeError):
+            pass
+
+        def fail():
+            raise Boom("x")
+
+        with self.assertRaises(Boom):
+            ex._io_call(fail, "fail")
+
+    def test_http_error_type_preserved(self):
+        """HTTPError 的类型与状态码都要保真，不能被包成别的异常。"""
+
+        def raise_http():
+            raise urllib.error.HTTPError(
+                "https://api.github.com/x", 404, "Not Found", {}, io.BytesIO(b"")
+            )
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            ex._io_call(raise_http, "err")
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_does_not_wait_when_not_cancelled(self):
+        """不中断时不能"提前返回"：慢 IO 该等多久还是等多久。"""
+        t0 = time.time()
+        ex._io_call(lambda: time.sleep(0.4), "slow")
+        self.assertGreaterEqual(time.time() - t0, 0.4)
+
+    def test_http_get_abandoned_while_waiting(self):
+        """http_get 卡在响应上时，中断也要立刻返回（不是等 60s）。"""
+
+        def stuck_open(*args, **kwargs):
+            time.sleep(30)
+
+        urllib.request.urlopen = stuck_open
+        self._poke_after(0.1)
+        t0 = time.time()
+        with self.assertRaises(ex.ExportCancelled):
+            ex.http_get("https://api.github.com/repos/x/y", None)
+        self.assertLess(time.time() - t0, 1.5)
+
+    def test_fetch_image_abandoned_while_waiting(self):
+        """图片下载卡在 CDN 上时同样立刻返回。"""
+
+        def stuck_open(*args, **kwargs):
+            time.sleep(30)
+
+        urllib.request.urlopen = stuck_open
+        self._poke_after(0.1)
+        t0 = time.time()
+        with self.assertRaises(ex.ExportCancelled):
+            ex.fetch_image_bytes("https://example.com/a.png", None, 1024)
+        self.assertLess(time.time() - t0, 1.5)
+
+    def test_graphql_abandoned_while_waiting(self):
+        """GraphQL 调用卡住时同样立刻返回。"""
+
+        def stuck_open(*args, **kwargs):
+            time.sleep(30)
+
+        urllib.request.urlopen = stuck_open
+        self._poke_after(0.1)
+        t0 = time.time()
+        with self.assertRaises(ex.ExportCancelled):
+            ex.graphql_post("t", "query { viewer { login } }")
+        self.assertLess(time.time() - t0, 1.5)
+
+    def test_abandoned_worker_is_daemon(self):
+        """被放弃的子线程必须是 daemon，否则程序退不掉。"""
+        seen = {}
+
+        def record():
+            seen["daemon"] = threading.current_thread().daemon
+
+        ex._io_call(record, "rec")
+        self.assertTrue(seen.get("daemon"), "IO 子线程不是 daemon，会挡住退出")
 
 
 if __name__ == "__main__":
