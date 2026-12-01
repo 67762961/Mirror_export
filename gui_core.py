@@ -371,10 +371,11 @@ _WARN_PREFIXES = ("[warn]", "[警告]", "[rate-limit]")
 # 成功提示只看**行首**：组合名是用户可控的，锚定后「已保存组合「失败试验」」不会因为名字里有
 # 「失败」就被判成 error，反过来进度行里的 commit 文案也不会因为含「已保存」被判成 success。
 _SUCCESS_PREFIXES = ("已保存组合", "已新建组合", "已删除组合", "已重命名组合", "完成。")
-# 进度行结构：`{stage} [{done}/{total} {pct:3d}%] · {note}`
+# 进度行结构：`{stage} [{done}/{total} {pct:3d}%]` 后跟行尾或 ` · {note}`
 # note 里可能塞了**上游可控文本**（commit 首行 / PR 标题 / tag / 文件路径），所以这类行
 # 必须在任何关键词规则之前被认出来，按 info 着色 —— 绝不让判定规则去读 note 的内容。
-_PROGRESS_RE = re.compile(r"^[^\[\]]{1,24}\[\d+/\d+\s+\d+%\]")
+# 尾部 `(?:\s|$)` 卡住形状：`progress()` 只会在 `]` 之后接 ` · note` 或直接结束。
+_PROGRESS_RE = re.compile(r"^[^\[\]]{1,32}\[\d+/\d+\s+\d+%\](\s|$)")
 # traceback 续行里的裸异常行：`ValueError: ...` / `requests.exceptions.HTTPError: ...`
 _EXC_LINE_RE = re.compile(r"^(?:[A-Za-z_][\w.]*)?(?:Error|Exception)\b")
 # 缓存写盘失败：必须锚定「」保存失败：」这个位置，不能用 `"失败" in text` ——

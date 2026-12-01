@@ -184,6 +184,44 @@ class ProgressLineTest(unittest.TestCase):
             self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO, line)
 
 
+class ProgressPatternTightnessTest(unittest.TestCase):
+    """进度行正则按**结构**匹配，不能被正文内容伪造，也不能过宽吞掉别的行。"""
+
+    def test_real_progress_shapes_match(self):
+        # export.py:279 实际会产出的形状（注意分数用 2/3 位宽、百分比右对齐）
+        lines = (
+            "  仓库信息 [1/1 100%]",
+            "  Commit diff [126/146  86%] · e4f7cc7 feat:xxx",
+            "  文件内容 [7/20  35%] · data/a.md（失败）",
+            "  分支 diff [0/0   0%]",
+            "  写出数据 [9/9 100%] · files.js",
+        )
+        for line in lines:
+            self.assertTrue(gc._PROGRESS_RE.match(line.strip()), line)
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO, line)
+
+    def test_error_line_containing_bracket_is_not_progress(self):
+        # 真实的错误行里带 `[1/2 50%]` 也不能被进度规则吞掉
+        line = "[错误] 步骤 [1/2 50%] 失败"
+        self.assertFalse(gc._PROGRESS_RE.match(line.strip()))
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_ERROR)
+
+    def test_stat_line_is_not_progress(self):
+        line = "  正文图片: 新下 0, 复用 5, 失败/跳过 0, 映射 3"
+        self.assertFalse(gc._PROGRESS_RE.match(line.strip()))
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_long_text_before_marker_is_not_progress(self):
+        # 阶段名是短的（最长「Tags/Releases」13 字符，正则上限 32）；
+        # 长句后面跟 `[n/m p%]` 不是进度行
+        line = ("  这条日志写得很长很长很长很长很长很长很长很长很长很长很长很长很长很长 [1/2 50%] 尾巴")
+        self.assertFalse(gc._PROGRESS_RE.match(line.strip()))
+
+    def test_cache_line_is_not_progress(self):
+        line = "[缓存] 组合「默认」已保存 → gh_token_cache.json"
+        self.assertFalse(gc._PROGRESS_RE.match(line.strip()))
+
+
 class ProfileNameHijackTest(unittest.TestCase):
     """组合名是**用户可控**的，判定不得被名字里的字样带跑。"""
 
