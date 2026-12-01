@@ -9,11 +9,13 @@
 PR 标题 / issue 标题里带「失败」二字的行全被标红；更糟的是红不红取决于
 上游仓库的文案，用户既无法理解也无法规避。
 
-用例分四组：
+用例分五组：
 1. 误报组 —— 正文含「失败」但语义正常，必须不红（bug 本体）；
 2. 真失败组 —— 各阶段单点失败必须仍然红，一个都不能漏（收紧规则的代价）；
 3. 判序组 —— `[warn] … 失败` 是警告不是错误，标签不得互相劫持；
-4. 边界组 —— 空行、纯空白、traceback 续行、缓存写盘失败等。
+4. 边界组 —— 空行、纯空白、traceback 续行、缓存写盘失败等；
+5. 进度行组 / 组合名组 —— 这两处的文字是**上游/用户可控**的，
+   任何「正文里出现某词」的判定都会被它们带跑（issue #28 的第二种表现）。
 """
 import sys
 import unittest
@@ -120,14 +122,130 @@ class OrderAndPrefixTest(unittest.TestCase):
         line = "[警告] 输出目录非空"
         self.assertEqual(gc.classify_log_line(line), gc.LOG_WARN)
 
-    def test_progress_note_failure_suffix_is_warn(self):
-        # 进度 note 的失败标记是**行尾固定后缀**，只认后缀
+
+class ProgressLineTest(unittest.TestCase):
+    """进度行一律 info —— 它的 note 里是**上游可控文本**，任何关键词规则都不许读。
+
+    这是 issue #28 的第二种表现：截图里 `Commit diff [135/146 92%] · 63cd148
+    fix:导出进行时将可选控件冻结 导出完成后恢复` 被标成成功绿，只因为 commit 首行
+    恰好含「导出完成」。同一条进度行还会因为 note 含「失败」「[错误]」「Traceback」
+    等字样被染成别的颜色 —— 级别完全由上游仓库的文案决定。
+    """
+
+    def test_commit_message_with_success_word_is_info(self):
+        # 用户截图里的原始行
+        line = ("  Commit diff [135/146 92%] · 63cd148 "
+                "fix:导出进行时将可选控件冻结 导出完成后恢复")
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_progress_note_with_success_hint_is_info(self):
+        for note in ("已保存组合后刷新下拉", "已删除组合时避免越界", "已新建组合后自动切换"):
+            line = f"  Commit diff [3/146  2%] · a1b2c3d feat:{note}"
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO, note)
+
+    def test_pr_title_with_success_word_is_info(self):
+        line = "  PR 详情 [12/80 15%] · #41 修复导出完成的提示重复"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_progress_note_with_error_prefix_is_info(self):
+        # note 里原样带着上游文案的「[错误]」，不因为它像前缀就变红
+        line = "  Commit diff [6/146  4%] · d4e5f6a [错误] 修复配置读取"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_progress_note_with_traceback_word_is_info(self):
+        line = "  Commit diff [8/146  5%] · f6a7b8c Traceback (most recent call last) 处理"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_progress_note_with_exception_line_is_info(self):
+        line = "  Commit diff [9/146  6%] · a7b8c9d ValueError: 加个防御"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_progress_note_with_failure_suffix_is_info(self):
+        # 上游标题本身以「（失败）」结尾时，也不能被当成进度 note 的失败标记
+        line = "  Commit diff [10/146 6%] · b8c9dae 修复回滚（失败）"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_real_failure_note_is_info_not_warn(self):
+        # 进度行的失败标记只是过程提示；真失败另有 `[warn] ... 失败: {e}` 行（见下条）
         line = "  文件内容 [7/20 35%] · data/a.md（失败）"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_progress_line_does_not_shadow_real_warn_line(self):
+        # 文件读取失败的**实质信息**在紧跟的 [warn] 行里，那条必须仍是 warn
+        line = "  [warn] 读取 data/a.md 失败: FileNotFoundError(2, ...)"
         self.assertEqual(gc.classify_log_line(line), gc.LOG_WARN)
 
-    def test_progress_note_halfwidth_suffix_is_warn(self):
-        line = "  文件内容 [7/20 35%] · data/a.md(失败)"
-        self.assertEqual(gc.classify_log_line(line), gc.LOG_WARN)
+    def test_branch_note_is_info(self):
+        line = "  分支对比 [2/9 22%] · dev（已包含于主干）"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_stage_transition_lines_are_info(self):
+        for line in ("  拉取 tags ...", "  写出 data/*.js ...", "  无新 commit"):
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO, line)
+
+
+class ProgressPatternTightnessTest(unittest.TestCase):
+    """进度行正则按**结构**匹配，不能被正文内容伪造，也不能过宽吞掉别的行。"""
+
+    def test_real_progress_shapes_match(self):
+        # export.py:279 实际会产出的形状（注意分数用 2/3 位宽、百分比右对齐）
+        lines = (
+            "  仓库信息 [1/1 100%]",
+            "  Commit diff [126/146  86%] · e4f7cc7 feat:xxx",
+            "  文件内容 [7/20  35%] · data/a.md（失败）",
+            "  分支 diff [0/0   0%]",
+            "  写出数据 [9/9 100%] · files.js",
+        )
+        for line in lines:
+            self.assertTrue(gc._PROGRESS_RE.match(line.strip()), line)
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO, line)
+
+    def test_error_line_containing_bracket_is_not_progress(self):
+        # 真实的错误行里带 `[1/2 50%]` 也不能被进度规则吞掉
+        line = "[错误] 步骤 [1/2 50%] 失败"
+        self.assertFalse(gc._PROGRESS_RE.match(line.strip()))
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_ERROR)
+
+    def test_stat_line_is_not_progress(self):
+        line = "  正文图片: 新下 0, 复用 5, 失败/跳过 0, 映射 3"
+        self.assertFalse(gc._PROGRESS_RE.match(line.strip()))
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
+
+    def test_long_text_before_marker_is_not_progress(self):
+        # 阶段名是短的（最长「Tags/Releases」13 字符，正则上限 32）；
+        # 长句后面跟 `[n/m p%]` 不是进度行
+        line = ("  这条日志写得很长很长很长很长很长很长很长很长很长很长很长很长很长很长 [1/2 50%] 尾巴")
+        self.assertFalse(gc._PROGRESS_RE.match(line.strip()))
+
+    def test_cache_line_is_not_progress(self):
+        line = "[缓存] 组合「默认」已保存 → gh_token_cache.json"
+        self.assertFalse(gc._PROGRESS_RE.match(line.strip()))
+
+
+class ProfileNameHijackTest(unittest.TestCase):
+    """组合名是**用户可控**的，判定不得被名字里的字样带跑。"""
+
+    NAMES = ("失败试验", "错误复现", "[错误]用例", "已保存的默认", "Traceback 复现")
+
+    def test_cache_save_success_stays_cache(self):
+        for n in self.NAMES:
+            line = f"[缓存] 组合「{n}」已保存 → gh_token_cache.json"
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_CACHE, n)
+
+    def test_cache_save_failure_stays_error(self):
+        for n in self.NAMES:
+            line = f"[缓存] 组合「{n}」保存失败：Permission denied"
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_ERROR, n)
+
+    def test_profile_ops_stay_success(self):
+        for n in self.NAMES:
+            for line in (f"已保存组合「{n}」", f"已新建组合「{n}」", f"已删除组合「{n}」"):
+                self.assertEqual(gc.classify_log_line(line), gc.LOG_SUCCESS, line)
+
+    def test_rename_is_success(self):
+        # 重命名的消息语序与其余相反：`组合「旧」已重命名为「新」`
+        line = "组合「默认」已重命名为「新名」"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_SUCCESS)
 
 
 class CacheAndSuccessTest(unittest.TestCase):
@@ -141,8 +259,10 @@ class CacheAndSuccessTest(unittest.TestCase):
         line = "[缓存] 当前未选组合，未保存；可点「另存为…」建一个"
         self.assertEqual(gc.classify_log_line(line), gc.LOG_CACHE)
 
-    def test_export_done(self):
-        self.assertEqual(gc.classify_log_line("导出完成"), gc.LOG_SUCCESS)
+    def test_export_done_banner(self):
+        # 导出真正结束的结束语（export.py 收尾那一行）
+        line = "完成。请将整个目录拷入内网，双击 index.html 打开。"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_SUCCESS)
 
     def test_profile_deleted(self):
         self.assertEqual(gc.classify_log_line("已删除组合「旧」"), gc.LOG_SUCCESS)

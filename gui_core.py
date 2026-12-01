@@ -368,11 +368,21 @@ _ERROR_PREFIXES = (
     "Traceback (most recent call last)",
 )
 _WARN_PREFIXES = ("[warn]", "[警告]", "[rate-limit]")
-_SUCCESS_HINTS = ("导出完成", "已保存", "已新建组合", "已删除组合", "已重命名组合")
-# 进度 note 的固定失败后缀（`export.py` 的 `progress(..., f"{path}（失败）")`）
-_FAIL_NOTE_SUFFIXES = ("（失败）", "(失败)")
+# 成功提示只看**行首**：组合名是用户可控的，锚定后「已保存组合「失败试验」」不会因为名字里有
+# 「失败」就被判成 error，反过来进度行里的 commit 文案也不会因为含「已保存」被判成 success。
+_SUCCESS_PREFIXES = ("已保存组合", "已新建组合", "已删除组合", "已重命名组合", "完成。")
+# 进度行结构：`{stage} [{done}/{total} {pct:3d}%]` 后跟行尾或 ` · {note}`
+# note 里可能塞了**上游可控文本**（commit 首行 / PR 标题 / tag / 文件路径），所以这类行
+# 必须在任何关键词规则之前被认出来，按 info 着色 —— 绝不让判定规则去读 note 的内容。
+# 尾部 `(?:\s|$)` 卡住形状：`progress()` 只会在 `]` 之后接 ` · note` 或直接结束。
+_PROGRESS_RE = re.compile(r"^[^\[\]]{1,32}\[\d+/\d+\s+\d+%\](\s|$)")
 # traceback 续行里的裸异常行：`ValueError: ...` / `requests.exceptions.HTTPError: ...`
 _EXC_LINE_RE = re.compile(r"^(?:[A-Za-z_][\w.]*)?(?:Error|Exception)\b")
+# 缓存写盘失败：必须锚定「」保存失败：」这个位置，不能用 `"失败" in text` ——
+# 组合名是用户可控的，名叫「失败试验」的组合**保存成功**时也会命中子串（实测误判成 error）。
+_CACHE_FAIL_RE = re.compile(r"^\[缓存\]\s*组合「.*」保存失败[：:]")
+# 组合重命名的成功行文案是「组合「旧」已重命名为「新」」，与其余 `已XX组合` 语序相反
+_RENAME_RE = re.compile(r"^组合「.*」已重命名为「")
 
 
 def classify_log_line(line: str) -> str:
@@ -386,13 +396,25 @@ def classify_log_line(line: str) -> str:
     PR 标题 / issue 标题全被误标红（issue #28）。真失败在日志里都有固定标记，
     按标记判定即可，不需要也不允许按字面猜。
 
+    同一条纪律适用于**所有**级别：`"已保存" in text` 这类成功判定同样会误伤 ——
+    进度行的 note 里就有 commit 首行，`fix:导出进行时将可选控件冻结 导出完成后恢复`
+    会被判成成功绿。凡是"正文里出现某词"的规则都不可靠，因为正文里是上游可控文本。
+
     判定顺序很重要：
-    1. 行首 error 前缀最先判 —— `[缓存] ... 保存失败：xxx` 要让写盘失败一眼可见；
-    2. `[warn]` 必须排在所有「失败」相关判定之后，否则 `[warn] xx 失败` 会被误升级成 error；
-    3. 进度 note 的 `（失败）` 是**行尾**固定后缀，只认后缀、不认正文里出现。
+    1. **进度行最先判**：行首是 `{阶段} [n/m p%]` 形态的行一律 info，因为其 note 里塞着
+       上游可控文本（commit 首行 / PR 标题 / tag / 文件路径），让任何关键词规则去读它
+       都会把「上游文案」变成「日志级别」（issue #28 的第二种表现：带「导出完成后恢复」
+       的 commit 被标成成功绿）；
+    2. 行首 error 前缀其次 —— `[缓存] ... 保存失败：xxx` 要让写盘失败一眼可见；
+    3. `[warn]` 必须排在缓存/成功判定之前，`[warn] xx 失败` 不能被误升级成 error；
+    4. 成功判定**只看行首**（`_SUCCESS_PREFIXES`），不做子串匹配。
     """
     text = (line or "").strip()
     if not text:
+        return LOG_INFO
+
+    # 进度行最先判：note 里是上游可控文本，任何关键词规则都不许读它（见块注释）
+    if _PROGRESS_RE.match(text):
         return LOG_INFO
 
     if text.startswith(_ERROR_PREFIXES):
@@ -403,19 +425,16 @@ def classify_log_line(line: str) -> str:
     if _EXC_LINE_RE.match(text):
         return LOG_ERROR
     # 缓存写盘失败同样属于错误（提示语承诺「已保存」却失败，用户必须看见）
-    if text.startswith("[缓存]") and "失败" in text:
+    if _CACHE_FAIL_RE.match(text):
         return LOG_ERROR
 
     if text.startswith(_WARN_PREFIXES):
-        return LOG_WARN
-    # 进度 note 的失败标记是固定后缀（`data/a.md（失败）`），不是正文里出现「失败」
-    if text.endswith(_FAIL_NOTE_SUFFIXES):
         return LOG_WARN
 
     if text.startswith("[缓存]"):
         return LOG_CACHE
 
-    if any(hint in text for hint in _SUCCESS_HINTS):
+    if text.startswith(_SUCCESS_PREFIXES) or _RENAME_RE.match(text):
         return LOG_SUCCESS
 
     return LOG_INFO
