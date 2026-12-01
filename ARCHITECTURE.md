@@ -330,15 +330,29 @@ python export.py --repo owner/name --full   # 强制全量
   - 判定**只看行首语义标记，不做整行关键词匹配**（issue #28）。历史实现末尾有一句
     `if "失败" in text: return LOG_ERROR`，于是统计行（`正文图片: 新下 0, 复用 5, 失败/跳过 0`）、
     以及 commit message / PR 标题 / issue 标题里带「失败」二字的内容全被标红；红不红还取决于上游
-    仓库的文案，用户既理解不了也规避不了。现在的判定顺序（顺序即契约）：
-    ① 空行 → info；② 行首 `_ERROR_PREFIXES`（`[错误]` / `[失败]` / `错误：` / `错误:` / `导出失败` /
-    `Traceback (most recent call last)`）→ error；③ traceback 续行（`File "` 开头、`XxxError:` 形式）
-    → error；④ `[缓存] … 失败` → error（写盘失败必须可见）；⑤ 行首 `_WARN_PREFIXES`
-    （`[warn]` / `[警告]` / `[rate-limit]`）→ warn；⑥ 行尾 `（失败）` 后缀（进度 note 的失败标记）
-    → warn；⑦ `[缓存]` → cache；⑧ 命中 `_SUCCESS_HINTS` → success；⑨ 其余 info。
-    第 ⑤ 条**必须**排在所有失败相关规则之前：`export.py` 有 24 处 `[warn]`，其中 16 处是
+    仓库的文案，用户既理解不了也规避不了。
+    **同一条纪律适用于所有级别**：`if "已保存" in text` 这类成功判定同样会误伤——进度行的 note 里
+    就是 commit 首行，`fix:导出进行时将可选控件冻结 导出完成后恢复` 会被判成成功绿（用户截图
+    反馈的第二处）。凡是「正文里出现某词」的规则都不可靠，因为**正文里是上游可控文本**。
+    现在的判定顺序（顺序即契约）：
+    ① 空行 → info；② **进度行 → info**（见下条）；③ 行首 `_ERROR_PREFIXES`（`[错误]` / `[失败]` /
+    `错误：` / `错误:` / `导出失败` / `Traceback (most recent call last)`）→ error；④ traceback 续行
+    （`File "` 开头、`XxxError:` 形式）→ error；⑤ `_CACHE_FAIL_RE`（`[缓存] 组合「…」保存失败：`）
+    → error；⑥ 行首 `_WARN_PREFIXES`（`[warn]` / `[警告]` / `[rate-limit]`）→ warn；⑦ `[缓存]`
+    → cache；⑧ 行首 `_SUCCESS_PREFIXES`（`已保存组合` 等）或 `_RENAME_RE`（`组合「…」已重命名为「`）
+    → success；⑨ 其余 info。
+    第 ⑥ 条**必须**排在缓存/成功判定之前：`export.py` 有 24 处 `[warn]`，其中 16 处是
     `[warn] … 失败: {e}`，那属于「可继续的降级」，被升级成红字同样是误报。
     `错误:` 用半角冒号的那一条不能省——`export.py` 的参数校验失败走的就是 `log("错误: …")`。
+  - **进度行必须最先判、且一律 info**：`progress()` 写出的行是
+    `  {阶段} [{done}/{total} {pct:3d}%] · {note}`（`export.py:279`），`note` 里塞着 commit 首行
+    （`:1808`）、PR/Issue 标题（`:1852` / `:1969`）、tag / 分支名、文件路径等**上游可控文本**。
+    用 `_PROGRESS_RE`（`^[^\[\]]{1,24}\[\d+/\d+\s+\d+%\]`）结构匹配认出来后直接判 info，
+    不让任何关键词规则去读 note。进度行的过程性失败（`data/a.md（失败）`）不着色——
+    实质信息在紧跟的 `[warn] 读取 … 失败: {e}` 行里（`export.py:2198`）。
+  - 组合名（profile name）是**用户可控**的：名叫「失败试验」的组合保存成功时，旧的
+    `"失败" in text` 会把它标红；因此缓存写盘失败必须用 `_CACHE_FAIL_RE` 锚定
+    `组合「…」保存失败：` 这个位置，不能按子串判。
   - 主题变化（手动切换 + `Theme.AUTO` 跟随系统）都要调 `LogPanel.refresh_colors()` 重刷，
     否则深色底上会留着浅色系颜色。手动切换走 `_toggle_theme`，系统切换走 `qconfig.themeChangedFinished`。
   - `LogPanel._trim()` 截掉头部 1000 行时必须**同步平移 `_spans`**，否则重刷颜色会错位到别的行。
