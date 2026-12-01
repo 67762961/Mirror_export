@@ -120,14 +120,14 @@ class OrderAndPrefixTest(unittest.TestCase):
         line = "[警告] 输出目录非空"
         self.assertEqual(gc.classify_log_line(line), gc.LOG_WARN)
 
-    def test_progress_note_failure_suffix_is_warn(self):
-        # 进度 note 的失败标记是**行尾固定后缀**，只认后缀
+    def test_progress_note_failure_suffix_is_info(self):
+        # 行为变更：进度行的 note 是上游可控文本，整行一律 info（实质信息在紧跟的 [warn] 行）
         line = "  文件内容 [7/20 35%] · data/a.md（失败）"
-        self.assertEqual(gc.classify_log_line(line), gc.LOG_WARN)
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
 
-    def test_progress_note_halfwidth_suffix_is_warn(self):
+    def test_progress_note_halfwidth_suffix_is_info(self):
         line = "  文件内容 [7/20 35%] · data/a.md(失败)"
-        self.assertEqual(gc.classify_log_line(line), gc.LOG_WARN)
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO)
 
 
 class CacheAndSuccessTest(unittest.TestCase):
@@ -142,7 +142,9 @@ class CacheAndSuccessTest(unittest.TestCase):
         self.assertEqual(gc.classify_log_line(line), gc.LOG_CACHE)
 
     def test_export_done(self):
-        self.assertEqual(gc.classify_log_line("导出完成"), gc.LOG_SUCCESS)
+        # 「导出完成」是界面 InfoBar 的标题，不进日志；真正的收尾行是 export.py 的结束语
+        line = "完成。请将整个目录拷入内网，双击 index.html 打开。"
+        self.assertEqual(gc.classify_log_line(line), gc.LOG_SUCCESS)
 
     def test_profile_deleted(self):
         self.assertEqual(gc.classify_log_line("已删除组合「旧」"), gc.LOG_SUCCESS)
