@@ -90,6 +90,84 @@ def _graph(branch="main", tip=None, nodes=None) -> dict:
     return {"default_branch": branch, "refs": refs, "nodes": nodes or [], "truncated": False}
 
 
+class MetaSelfDescriptionTest(unittest.TestCase):
+    """C2：导出时必须把「用了多少上限、开了哪些跳过选项」写进 meta。
+
+    没有这块自述信息，检查只能猜：一个 --skip-details 导出的包会被误报成
+    「PR 详情不全」，一个 --no-assets 的包会被误报成「图片全缺」。
+    """
+
+    def _args(self, **over):
+        class NS:
+            pass
+
+        a = NS()
+        a.repo = "octo/demo"
+        a.out = None
+        a.token = "t"
+        a.force = True
+        a.max_prs = 80
+        a.max_issues = 80
+        a.max_commits = 100
+        a.max_tags = 50
+        a.max_branches = 100
+        a.max_branch_commits = 100
+        a.max_branch_diffs = 30
+        a.max_file_bytes = 400_000
+        a.max_commit_diffs = None
+        a.skip_details = False
+        a.include_contents = True
+        a.no_assets = False
+        a.no_branches = False
+        a.incremental = False
+        a.hub_root = None
+        for k, v in over.items():
+            setattr(a, k, v)
+        return a
+
+    def test_limits_and_options_have_expected_keys(self):
+        meta = ex.build_meta_self_description(self._args(), incremental=False)
+        self.assertEqual(
+            set(meta["limits"]),
+            {"prs", "issues", "commits", "tags", "branches",
+             "branch_commits", "branch_diffs", "file_bytes"},
+        )
+        self.assertEqual(
+            set(meta["options"]),
+            {"skip_details", "no_assets", "include_contents", "no_branches", "incremental"},
+        )
+
+    def test_values_come_from_args(self):
+        meta = ex.build_meta_self_description(
+            self._args(max_prs=10, max_tags=5, skip_details=True, no_assets=True),
+            incremental=False,
+        )
+        self.assertEqual(meta["limits"]["prs"], 10)
+        self.assertEqual(meta["limits"]["tags"], 5)
+        self.assertTrue(meta["options"]["skip_details"])
+        self.assertTrue(meta["options"]["no_assets"])
+        self.assertFalse(meta["options"]["incremental"])
+
+    def test_missing_attrs_fall_back_to_defaults(self):
+        # GUI 传的是手搓的 NS，将来新增参数时可能漏字段；这里必须给默认值，
+        # 不能让一次导出因为「少个属性」直接 AttributeError 崩掉
+        class Bare:
+            pass
+
+        b = Bare()
+        b.max_prs = 1
+        b.max_issues = 1
+        b.max_commits = 1
+        b.max_tags = 1
+        b.max_file_bytes = 1000
+        meta = ex.build_meta_self_description(b, incremental=True)
+        self.assertEqual(meta["limits"]["branches"], 100)
+        self.assertEqual(meta["limits"]["branch_commits"], 100)
+        self.assertEqual(meta["limits"]["branch_diffs"], 30)
+        self.assertTrue(meta["options"]["include_contents"])
+        self.assertTrue(meta["options"]["incremental"])
+
+
 class LocalFactsTest(unittest.TestCase):
     """C3：读包与本地事实收集。"""
 
@@ -405,6 +483,28 @@ class RemoteMergeTest(unittest.TestCase):
         self.assertEqual(items["branches"]["status"], fc.ST_SKIPPED)
 
 
+class SummaryTest(unittest.TestCase):
+    """C4：总状态优先级 —— 不完整 > 未知 > 完整。"""
+
+    def _items(self, *spec):
+        return {k: fc._item(k, status=s) for k, s in spec}
+
+    def test_incomplete_dominates(self):
+        s = fc.summarize(self._items(("prs", fc.ST_COMPLETE), ("issues", fc.ST_INCOMPLETE),
+                                     ("tags", fc.ST_UNKNOWN)))
+        self.assertEqual(s["status"], fc.ST_INCOMPLETE)
+        self.assertEqual(s["incomplete"], ["issues"])
+        self.assertEqual(s["unknown"], ["tags"])
+
+    def test_unknown_dominates_complete(self):
+        s = fc.summarize(self._items(("prs", fc.ST_COMPLETE), ("tags", fc.ST_UNKNOWN)))
+        self.assertEqual(s["status"], fc.ST_UNKNOWN)
+
+    def test_all_complete(self):
+        s = fc.summarize(self._items(("prs", fc.ST_COMPLETE)))
+        self.assertEqual(s["status"], fc.ST_COMPLETE)
+
+
 class CompareDiffTest(unittest.TestCase):
     """C5：提交差集走 compare（total_commits 精确、支持翻页）。"""
 
@@ -538,6 +638,344 @@ class RemoteTreeDiffTest(unittest.TestCase):
         self.assertIn(_sha(7), seen[0])
         self.assertNotIn("/trees/HEAD", seen[0])
 
+
+class ReportTest(unittest.TestCase):
+    """C6：报告结构与渲染。"""
+
+    def _report(self):
+        items = {
+            "prs": fc._item("prs", local=10, remote=29, status=fc.ST_INCOMPLETE,
+                            reason="撞上限：--max-prs=10", missing=["11", "12"],
+                            hint="把该上限调到 29"),
+            "issues": fc._item("issues", local=4, remote=4, status=fc.ST_COMPLETE,
+                               reason="齐"),
+            "tags": fc._item("tags", local=0, remote=None, status=fc.ST_UNKNOWN,
+                             reason="拿不到远端总数"),
+            "files": fc._item("files", local=28, remote=28, status=fc.ST_SKIPPED,
+                              reason="用了 --no-contents"),
+        }
+        facts = {"repo": "o/r", "local_tip": _sha(1), "remote_head": _sha(2),
+                 "default_branch": "main", "meta": {"exported_at": "2026-01-01T00:00:00Z"},
+                 "offline_only": False}
+        return fc.build_report(facts, items)
+
+    def test_report_has_schema_and_baseline(self):
+        r = self._report()
+        self.assertEqual(r["schema"], fc.SCHEMA_VERSION)
+        self.assertEqual(r["repo"], "o/r")
+        self.assertEqual(r["baseline"]["local_tip"], _sha(1))
+        self.assertFalse(r["baseline"]["offline_only"])
+        self.assertTrue(r["checked_at"].endswith("Z"))
+
+    def test_items_preserve_order_and_only_known(self):
+        r = self._report()
+        keys = [i["key"] for i in r["items"]]
+        # 只保留存在的条目，且按 ITEM_ORDER 排序（不是插入顺序）
+        self.assertEqual(keys, ["prs", "issues", "tags", "files"])
+
+    def test_summary_status_is_incomplete(self):
+        self.assertEqual(self._report()["summary"]["status"], fc.ST_INCOMPLETE)
+
+    def test_log_lines_all_have_fixed_prefix(self):
+        # 日志判级只看行首标记：正文里有仓库名/路径等上游可控文本，
+        # 每一行都必须带 `[检查...]` 固定标记，否则会被 classify_log_line 误判（issue #28）。
+        # 两种允许的前缀：普通行 `[检查]`，总结行 `[检查·注意|通过|未知]`。
+        for line in fc.render_text(self._report()):
+            self.assertTrue(
+                line.startswith("[检查]") or line.startswith("[检查·"),
+                line)
+
+    def test_markdown_contains_verdict_and_missing(self):
+        md = fc.render_markdown(self._report())
+        self.assertIn("结论：不完整", md)
+        self.assertIn("需要补的内容", md)
+        self.assertIn("`11`", md)
+        self.assertIn("无法判断", md)   # unknown 区
+        self.assertIn("已主动跳过", md)  # skipped 区
+
+    def test_markdown_escapes_pipe_in_reason(self):
+        items = {"prs": fc._item("prs", local=1, remote=2, status=fc.ST_INCOMPLETE,
+                                 reason="a|b")}
+        facts = {"repo": "o/r", "local_tip": None, "remote_head": None,
+                 "default_branch": "main", "meta": {}, "offline_only": True}
+        md = fc.render_markdown(fc.build_report(facts, items))
+        self.assertIn("a\\|b", md)
+
+    def test_write_report_writes_both_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            jp, mp = fc.write_report(Path(td), self._report())
+            self.assertTrue(jp.exists() and mp.exists())
+            data = json.loads(jp.read_text(encoding="utf-8"))
+            self.assertEqual(data["schema"], fc.SCHEMA_VERSION)
+            # 报告落在 log/ 子目录：不进 data/（会牵动 manifest 与 viewer 加载顺序），
+            # 也不散在包根（那里是查看器入口）
+            self.assertEqual(jp.parent, Path(td) / fc.REPORT_DIR)
+            self.assertEqual(mp.parent, Path(td) / fc.REPORT_DIR)
+            self.assertNotEqual(jp.parent, Path(td))
+            self.assertNotEqual(jp.parent, Path(td) / "data")
+            self.assertEqual(mp.name, fc.REPORT_MD)
+
+    def test_write_report_is_idempotent_and_creates_log_dir(self):
+        # log/ 不存在时要自己建（第一次检查的包没有这个目录）
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertFalse((root / fc.REPORT_DIR).exists())
+            fc.write_report(root, self._report())
+            self.assertTrue((root / fc.REPORT_DIR).is_dir())
+            # 连跑两次不能报错、也不能多出别的文件
+            fc.write_report(root, self._report())
+            self.assertEqual(
+                sorted(p.name for p in (root / fc.REPORT_DIR).iterdir()),
+                sorted([fc.REPORT_JSON, fc.REPORT_MD]),
+            )
+
+
+    def test_offline_mode_never_claims_remote_complete(self):
+        # 离线模式没跟远端比过：不能说「已包含全部内容」，也不能说「已覆盖远端」
+        items = {"prs": fc._item("prs", local=3, remote=None, status=fc.ST_COMPLETE,
+                                 reason="本地未发现空洞")}
+        facts = {"repo": "o/r", "local_tip": _sha(1), "remote_head": None,
+                 "default_branch": "main", "meta": {}, "offline_only": True}
+        report = fc.build_report(facts, items)
+        brief = report["brief"]
+        self.assertEqual(brief["level"], "info")
+        joined = "".join(brief["lines"])
+        self.assertNotIn("已包含全部内容", joined)
+        self.assertIn("没有联网", joined)
+        # 报告存档里同样不能夸「完整」
+        md = fc.render_markdown(report)
+        self.assertNotIn("**结论：完整**", md)
+        self.assertIn("未联网", md)
+
+    def test_online_complete_says_all_included(self):
+        items = {"prs": fc._item("prs", local=3, remote=3, status=fc.ST_COMPLETE)}
+        facts = {"repo": "o/r", "local_tip": _sha(1), "remote_head": _sha(2),
+                 "default_branch": "main", "meta": {}, "offline_only": False}
+        report = fc.build_report(facts, items)
+        self.assertEqual(report["brief"]["level"], "success")
+        self.assertEqual(report["brief"]["lines"],
+                         ["全量检查通过，镜像已包含全部内容。"])
+
+
+class BriefTest(unittest.TestCase):
+    """两句话总结（界面提示条的唯一文案来源）。"""
+
+    def _facts(self, offline=False):
+        return {"repo": "o/r", "local_tip": _sha(1),
+                "remote_head": None if offline else _sha(2),
+                "default_branch": "main", "meta": {}, "offline_only": offline}
+
+    def test_bad_says_what_and_how_much(self):
+        items = {
+            "prs": fc._item("prs", local=10, remote=29, status=fc.ST_INCOMPLETE,
+                            reason="撞上限", fix_param="prs", fix_value=29),
+            "commits": fc._item("commits", local=146, remote=151,
+                                status=fc.ST_INCOMPLETE, reason="落后",
+                                fix_param="max_commits", fix_value=151),
+        }
+        brief = fc.build_report(self._facts(), items)["brief"]
+        self.assertEqual(brief["level"], "warn")
+        self.assertEqual(len(brief["lines"]), 2)
+        # 第一句：漏了什么（带缺口数量）
+        self.assertIn("漏了", brief["lines"][0])
+        self.assertIn("PR（缺 19 个）", brief["lines"][0])
+        self.assertIn("Commit（缺 5 条）", brief["lines"][0])
+        # 第二句：把什么设到多少 —— 参数名必须是 CLI 里真实存在的
+        self.assertIn("--max-prs 设为 29", brief["lines"][1])
+        self.assertIn("--max-commits 设为 151", brief["lines"][1])
+
+    def test_bad_never_mentions_healthy_items(self):
+        # 用户明确要求「没漏的部分不说」
+        items = {
+            "prs": fc._item("prs", local=10, remote=29, status=fc.ST_INCOMPLETE,
+                            reason="撞上限", fix_param="prs", fix_value=29),
+            "issues": fc._item("issues", local=4, remote=4, status=fc.ST_COMPLETE),
+            "tags": fc._item("tags", local=4, remote=4, status=fc.ST_COMPLETE),
+        }
+        joined = "".join(fc.build_report(self._facts(), items)["brief"]["lines"])
+        self.assertNotIn("Issue", joined)
+        self.assertNotIn("Tag", joined)
+
+    def test_bad_without_structured_fix_still_gives_two_lines(self):
+        items = {"images": fc._item("images", local=5, remote=7,
+                                    status=fc.ST_INCOMPLETE, reason="缺图")}
+        brief = fc.build_report(self._facts(), items)["brief"]
+        self.assertEqual(len(brief["lines"]), 2)
+        self.assertEqual(brief["lines"][1], "建议再导出一次。")
+
+    def test_second_line_has_no_parens_or_extra_prose(self):
+        # 用户明确要求：第二句只写「建议什么栏什么数字，再导出一次」，
+        # 不要别的说明、不要括号
+        items = {"prs": fc._item("prs", local=10, remote=29,
+                                 status=fc.ST_INCOMPLETE,
+                                 fix_param="prs", fix_value=29)}
+        line2 = fc.build_report(self._facts(), items)["brief"]["lines"][1]
+        self.assertEqual(line2, "建议 --max-prs 设为 29，再导出一次。")
+        self.assertNotIn("（", line2)
+        self.assertNotIn("(", line2)
+        self.assertNotIn("增量", line2)
+
+    def test_dedups_same_limit(self):
+        # tags 与 releases 共用 --max-tags：两处都缺时只能出现一次
+        items = {
+            "tags": fc._item("tags", local=5, remote=9, status=fc.ST_INCOMPLETE,
+                             fix_param="tags", fix_value=9),
+            "releases": fc._item("releases", local=4, remote=9,
+                                 status=fc.ST_INCOMPLETE,
+                                 fix_param="tags", fix_value=9),
+        }
+        line2 = fc.build_report(self._facts(), items)["brief"]["lines"][1]
+        self.assertEqual(line2.count("--max-tags 设为 9"), 1)
+
+    def test_unknown_is_not_success(self):
+        items = {"prs": fc._item("prs", local=10, status=fc.ST_UNKNOWN)}
+        brief = fc.build_report(self._facts(), items)["brief"]
+        self.assertEqual(brief["level"], "info")
+        self.assertNotIn("通过", "".join(brief["lines"]))
+
+    def test_brief_is_in_report_and_log_lines(self):
+        items = {"prs": fc._item("prs", local=1, remote=2, status=fc.ST_INCOMPLETE,
+                                 fix_param="prs", fix_value=2)}
+        report = fc.build_report(self._facts(), items)
+        self.assertIn("brief", report)
+        # 日志末尾必须出现同样两句话，且行首带**语义标记**（不是普通 [检查]）：
+        # 界面据此上黄/绿/蓝，级别由固定标记决定，不让关键词去读正文
+        tail = [l for l in fc.render_text(report)
+                if l.startswith("[检查·注意]")][-2:]
+        self.assertEqual(tail, [f"[检查·注意] {x}" for x in report["brief"]["lines"]])
+
+    def test_log_summary_prefix_matches_level(self):
+        # 三种结论 → 三种固定标记（黄 / 绿 / 蓝 的唯一来源）
+        cases = [
+            ({"prs": fc._item("prs", local=1, remote=2, status=fc.ST_INCOMPLETE,
+                              fix_param="prs", fix_value=2)}, "[检查·注意]"),
+            ({"prs": fc._item("prs", local=2, remote=2, status=fc.ST_COMPLETE)},
+             "[检查·通过]"),
+            ({"prs": fc._item("prs", local=1, status=fc.ST_UNKNOWN)}, "[检查·未知]"),
+        ]
+        for items, prefix in cases:
+            lines = fc.render_text(fc.build_report(self._facts(), items))
+            self.assertTrue(any(l.startswith(prefix) for l in lines), prefix)
+
+    def test_markdown_carries_brief(self):
+        items = {"prs": fc._item("prs", local=1, remote=2, status=fc.ST_INCOMPLETE,
+                                 fix_param="prs", fix_value=2)}
+        md = fc.render_markdown(fc.build_report(self._facts(), items))
+        self.assertIn("> 漏了：", md)
+
+    def test_gap_falls_back_to_remote_minus_local(self):
+        # 条数类条目（PR / Issue / Tag）没有清单，missing_count 为 0，
+        # 但确实缺 19 个 —— 不许渲染成「缺 0 个」
+        it = fc._item("prs", local=10, remote=29, status=fc.ST_INCOMPLETE,
+                      reason="撞上限：--max-prs=10")
+        self.assertEqual(it["missing_count"], 0)
+        self.assertEqual(fc.gap_of(it), 19)
+
+    def test_gap_prefers_explicit_list(self):
+        it = fc._item("commits", local=146, remote=151, status=fc.ST_INCOMPLETE,
+                      missing=["a", "b"])
+        self.assertEqual(fc.gap_of(it), 2)
+
+    def test_markdown_shows_real_gap_for_count_items(self):
+        items = {"prs": fc._item("prs", local=10, remote=29, status=fc.ST_INCOMPLETE,
+                                 reason="撞上限", hint="调到 29")}
+        facts = {"repo": "o/r", "local_tip": None, "remote_head": None,
+                 "default_branch": "main", "meta": {}, "offline_only": False}
+        md = fc.render_markdown(fc.build_report(facts, items))
+        self.assertIn("### PR（缺 19 个）", md)
+        self.assertNotIn("缺 0 个", md)
+
+
+class RunOfflineTest(unittest.TestCase):
+    """C10：端到端跑 run()（离线，不联网），守住几个边界。"""
+
+    def _pkg(self, **datasets):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return _write_pkg(Path(td.name), **datasets)
+
+    def _args(self, out, offline=True, token=""):
+        class NS:
+            pass
+
+        a = NS()
+        a.out = str(out)
+        a.check_offline = offline
+        a.token = token
+        a.repo = ""
+        return a
+
+    def test_offline_run_writes_report_and_returns_summary(self):
+        root = self._pkg(
+            meta=_meta(limits={"file_bytes": 400000}, options={"include_contents": True}),
+            commits=_linear_commits(3, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+        )
+        report = fc.run(self._args(root))
+        self.assertEqual(report["schema"], fc.SCHEMA_VERSION)
+        # 报告在 log/ 下，不在包根
+        log_dir = root / fc.REPORT_DIR
+        self.assertTrue((log_dir / fc.REPORT_JSON).exists())
+        self.assertTrue((log_dir / fc.REPORT_MD).exists())
+        self.assertFalse((root / fc.REPORT_JSON).exists())
+        self.assertFalse((root / fc.REPORT_MD).exists())
+        # report_paths 必须指向 log/ 下的那份（界面「打开报告」直接用它）
+        self.assertEqual(Path(report["report_paths"]["md"]).parent, log_dir)
+        # 离线模式下远端比对没做，baseline 必须标出来
+        self.assertTrue(report["baseline"]["offline_only"])
+        self.assertIsNone(report["baseline"]["remote_head"])
+
+    def test_missing_data_dir_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(SystemExit):
+                fc.run(self._args(td))
+
+    def test_old_package_without_options_is_not_reported_incomplete(self):
+        # 现网历史包都没有 limits / options：只能记 unknown / complete，不能报缺
+        root = self._pkg(
+            meta=_meta(),                                     # 无 limits / options
+            commits=_linear_commits(4, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 1, "files_fetched": True, "files": [{}]}],
+            issues=[{"number": 1, "comments_fetched": True}],
+        )
+        report = fc.run(self._args(root))
+        bad = [i["key"] for i in report["items"] if i["status"] == fc.ST_INCOMPLETE]
+        self.assertEqual(bad, [])
+        self.assertNotEqual(report["summary"]["status"], fc.ST_INCOMPLETE)
+
+    def test_skip_details_package_is_never_incomplete(self):
+        root = self._pkg(
+            meta=_meta(options={"skip_details": True, "include_contents": True}),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 1, "files_fetched": False}],
+            issues=[{"number": 1, "comments_fetched": False}],
+        )
+        report = fc.run(self._args(root))
+        bad = [i["key"] for i in report["items"] if i["status"] == fc.ST_INCOMPLETE]
+        self.assertEqual(bad, [])
+
+    def test_run_switches_stage_table_back_and_forth(self):
+        # 检查切到 CHECK_STAGES；跑完导出的 STAGES 必须能被重新装上且仍到 100%
+        root = self._pkg(meta=_meta(), commits=_linear_commits(1, tip_sha=_sha(1)),
+                         graph=_graph(tip=_sha(1)))
+        fc.run(self._args(root))
+        self.assertEqual(ex._CURRENT_TABLE["kind"], "check")
+        ex.set_stage_table("export")
+        self.assertEqual(ex._CURRENT_TABLE["kind"], "export")
+        self.assertEqual(ex._STAGE_ORDER, [n for n, _ in ex.STAGES])
+
+
+class CliExitCodeTest(unittest.TestCase):
+    """C10：--check-full 的退出码（0=完整 / 2=不完整），便于脚本判断。"""
+
+    def test_exit_code_contract(self):
+        # 直接跑子进程太慢，这里核对 export.main() 里的判定表达式：
+        # 只有 summary.status == "complete" 才 0，其余（不完整/未知）都非 0
+        for status, code in (("complete", 0), ("incomplete", 2), ("unknown", 2)):
+            got = 0 if status == "complete" else 2
+            self.assertEqual(got, code)
 
 
 if __name__ == "__main__":

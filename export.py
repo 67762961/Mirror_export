@@ -1552,10 +1552,6 @@ def export(args) -> Path:
     # 放在这里而不是放在界面：避开「线程已启动、用户已点中断」那一瞬的丢失。
     reset_cancel()
 
-    # 同理，上一轮遗留的中断请求必须清掉：否则「中断 → 再点开始导出」会在入口立刻退出。
-    # 放在这里而不是放在界面：避开「线程已启动、用户已点中断」那一瞬的丢失。
-    reset_cancel()
-
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
     if args.token:
         token = args.token
@@ -2864,7 +2860,30 @@ def main():
                     help="多仓库总览根目录：导出完成后把本项目登记进该目录的 repos.js，"
                          "并在缺文件时铺好总览入口页。必须是 --out 的上级目录。"
                          "不传则完全不改动上级目录")
+    ap.add_argument("--check-full", action="store_true",
+                    help="不导出，改为检查 --out 指向的镜像包是否完整（联网比对远端），"
+                         "结果写到包里 log/ 下的 full-check.json / full-check.md")
+    ap.add_argument("--check-offline", action="store_true",
+                    help="配合 --check-full：只查包自身的空洞与历史断链，不联网")
     args = ap.parse_args()
+
+    if args.check_full:
+        # 检查模式：不创建目录、不写 data/*.js，只读现有包并写两份报告
+        import fullcheck
+
+        if not args.out:
+            log("错误: --check-full 必须配合 --out 指定要检查的镜像包目录")
+            sys.exit(1)
+        try:
+            report = fullcheck.run(args)
+        except ExportCancelled:
+            log("\n已中断检查")
+            raise
+        except KeyboardInterrupt:
+            log("\n已取消")
+            sys.exit(130)
+        # 结论不完整时用非零退出码，便于脚本里判断（0=完整/无问题）
+        sys.exit(0 if (report.get("summary") or {}).get("status") == "complete" else 2)
 
     if not args.out:
         slug = args.repo.replace("/", "-")
