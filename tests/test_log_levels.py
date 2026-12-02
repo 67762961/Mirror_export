@@ -290,5 +290,52 @@ class EdgeCaseTest(unittest.TestCase):
         self.assertEqual(len(set(levels)), len(levels))
 
 
+class CheckLineTest(unittest.TestCase):
+    """全量检查的日志行（issue #30）：同样不许被关键词带跑。
+
+    `fullcheck.render_text()` 的每一行都以 `[检查]` 开头，正文里是仓库名、
+    文件路径、缺失 sha 这类**上游可控文本**。issue #28 的教训是：判定只许看
+    行首固定标记，绝不能让正文里的字（「失败」「缺失」「不完整」）决定颜色。
+    """
+
+    def test_check_lines_are_info_even_with_alarming_words(self):
+        lines = [
+            "[检查] 仓库 67762961/Mirror_export",
+            "[检查] PR  不完整  本地 10 / 远端 29 个  撞上限：--max-prs=10，少 19",
+            "[检查] Issue 评论  不完整  本地 2 个  2 个 Issue 的评论没抓到",
+            "[检查] 文件  不完整  本地 28 项  远端有 3 个文件本地没有",
+            "[检查] 结论：不完整 —— Commit、PR 需要再导出一轮才能补齐",
+            "[检查] 结论：完整 —— 本地已覆盖远端当前状态",
+            "[检查] 结论：无法判断 —— 有项目拿不到远端总数，试试联网重查",
+            "[检查]    ↳ 把该上限调到 29（或 0=全部）再导一次",
+        ]
+        for line in lines:
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO, line)
+
+    def test_check_line_with_repo_named_failure_is_still_info(self):
+        # 仓库名里带「失败」二字（用户可控），不能让整行变红
+        self.assertEqual(
+            gc.classify_log_line("[检查] 仓库 someone/失败试验"), gc.LOG_INFO)
+
+    def test_check_warn_lines_are_warn(self):
+        # [warn] 排在 [检查] 之前，检查里的降级提示必须仍是黄色而不是 info
+        for line in (
+            "[warn] 检查: 取远端文件树失败: timeout",
+            "[warn] 检查: REST 探测 prs 总数失败: down",
+            "[warn] 检查: GraphQL 取远端总数失败（改用 REST 兜底）: 403",
+        ):
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_WARN, line)
+
+    def test_check_failure_line_is_error(self):
+        self.assertEqual(
+            gc.classify_log_line("[错误] 检查中止（exit code 1），详见上方日志"),
+            gc.LOG_ERROR)
+
+    def test_progress_lines_from_check_mode_are_info(self):
+        # 检查模式复用同一套 __PROGRESS__ 文案，note 里也可能带路径
+        self.assertEqual(
+            gc.classify_log_line("  提交缺口 [1/1 100%] · 5 条"), gc.LOG_INFO)
+
+
 if __name__ == "__main__":
     unittest.main()
