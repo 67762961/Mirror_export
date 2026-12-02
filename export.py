@@ -187,6 +187,11 @@ def _fetch_once(req, timeout: float):
 
 # --- 阶段表：顺序即执行顺序，权重只影响进度条平滑度，不影响导出行为 ---
 # 新增阶段时必须在此登记，否则进度条会缺失该段（见 AGENTS.md）。
+#
+# **两张表，别追加**：导出与全量检查是两条独立的流水线，各有自己的阶段。
+# 曾经想「把检查阶段 append 进 STAGES」，实测会让导出最后一帧的 overall 从 100
+# 掉到 98——新阶段从未上报，却已经进了 live_weight 的分母（静默回归，日志正常）。
+# 所以这里用 set_stage_table(kind) 整表切换，而不是往同一张表里加。
 STAGES = [
     ("仓库信息", 1),
     ("Tags/Releases", 2),
@@ -207,9 +212,49 @@ STAGES = [
     ("写出数据", 1),
 ]
 
+# 全量检查（`fullcheck.run()`）自己的阶段表。与 STAGES 是**两张独立的表**，
+# 由 set_stage_table() 整表切换，绝不混在一张表里（理由见上面的注释）。
+# 检查不做网络重活：读包与离线判定占大头，联网只占最后两项。
+CHECK_STAGES = [
+    ("读取本地包", 3),
+    ("离线判定", 8),
+    ("远端总数", 4),
+    ("提交缺口", 4),
+    ("文件与图片", 4),
+    ("写出报告", 1),
+]
+
+STAGE_TABLES = {"export": STAGES, "check": CHECK_STAGES}
+
 _STAGE_ORDER = [name for name, _ in STAGES]
 _STAGE_WEIGHT = dict(STAGES)
 _STAGE_INDEX = {name: i for i, name in enumerate(_STAGE_ORDER, 1)}
+# 当前生效的是哪张表（"export" / "check"），仅用于诊断与单测
+_CURRENT_TABLE = {"kind": "export"}
+
+
+def set_stage_table(kind: str) -> None:
+    """把进度统计切到指定的阶段表，并重置本轮的进度状态。
+
+    **必须在任何 progress() 调用之前调用**：export() 与 fullcheck.run() 各自在入口
+    切一次。两张表的阶段名互不重叠，切错表会让 progress() 找不到阶段（idx=0、
+    stage_w=0），表现为进度条不动——所以入口处只认 STAGE_TABLES 里的 key，未知值
+    直接抛错，避免拼写错误被静默吞掉。
+
+    这里用**原地改写**而不是重新绑定：`_STAGE_ORDER` 等是模块级全局，progress()
+    每次按名字读取，重新绑定也能工作；但原地改能让任何持有引用的调用方（含测试）
+    看到同一份数据，省掉一类「改了这个忘了那个」的麻烦。
+    """
+    table = STAGE_TABLES.get(kind)
+    if table is None:
+        raise ValueError(f"未知的阶段表: {kind!r}（可选 {sorted(STAGE_TABLES)}）")
+    _STAGE_ORDER[:] = [name for name, _ in table]
+    _STAGE_WEIGHT.clear()
+    _STAGE_WEIGHT.update(table)
+    _STAGE_INDEX.clear()
+    _STAGE_INDEX.update({name: i for i, name in enumerate(_STAGE_ORDER, 1)})
+    _CURRENT_TABLE["kind"] = kind
+    reset_progress()
 # 全局进度按「本轮实际会执行的阶段」折算：跳过某阶段（--no-assets / --skip-details）时，
 # 其权重在分子与分母中一并剔除，保证最终仍能到 100%，且不会因分母变动而忽高忽低。
 _STAGE_DECLARED = {"max_idx": 0}
@@ -1465,10 +1510,44 @@ def merge_image_map(prev_map: dict | None, new_map: dict | None, out: Path) -> d
     return merged
 
 
+def build_meta_self_description(args, incremental: bool) -> dict:
+    """把「这轮用了什么上限、开了哪些跳过选项」整理成 meta 里的自述块。
+
+    只有记下这两块，全量检查（`fullcheck`）才能分清「撞上限导致的缺失」与
+    「用户主动跳过的项」——否则一个 `--skip-details` 导出的包会被误报成
+    「PR 详情不全」、`--no-assets` 的包会被误报成「图片全缺」。
+
+    旧包没有这两块字段，检查侧一律记 `unknown`（而不是报缺）。
+    取值全部走 `getattr` 兜底：GUI 传的是手搓的 `NS`，将来新增参数时可能漏字段，
+    不能让一次导出因为「少个属性」直接 `AttributeError` 崩掉。
+    """
+    limits = {
+        "prs": args.max_prs,
+        "issues": args.max_issues,
+        "commits": args.max_commits,
+        "tags": args.max_tags,
+        "branches": getattr(args, "max_branches", 100),
+        "branch_commits": getattr(args, "max_branch_commits", 100),
+        "branch_diffs": getattr(args, "max_branch_diffs", 30),
+        "file_bytes": args.max_file_bytes,
+    }
+    options = {
+        "skip_details": bool(getattr(args, "skip_details", False)),
+        "no_assets": bool(getattr(args, "no_assets", False)),
+        "include_contents": bool(getattr(args, "include_contents", True)),
+        "no_branches": bool(getattr(args, "no_branches", False)),
+        "incremental": bool(incremental),
+    }
+    return {"limits": limits, "options": options}
+
+
 def export(args) -> Path:
     # 每轮导出都必须重置进度状态：GUI 在同一进程内连续导出多个组合时，
     # 上一轮遗留的 overall=100 会让新一轮首帧直接显示 100%（见 reset_progress）。
-    reset_progress()
+    # set_stage_table 内部已含 reset_progress：同一进程里可能刚跑完全量检查，
+    # 那时生效的是 CHECK_STAGES，必须切回导出的 17 个阶段，否则 check_cancel 之外
+    # 的所有 progress() 都会找不到阶段、进度条纹丝不动。
+    set_stage_table("export")
     # 同理，上一轮遗留的中断请求必须清掉：否则「中断 → 再点开始导出」会在入口立刻退出。
     # 放在这里而不是放在界面：避开「线程已启动、用户已点中断」那一瞬的丢失。
     reset_cancel()
@@ -1556,13 +1635,9 @@ def export(args) -> Path:
         "exporter": "Mirror_export",
         "incremental": incremental and bool(prev),
         "image_map": {},
-        "limits": {
-            "prs": args.max_prs,
-            "issues": args.max_issues,
-            "commits": args.max_commits,
-            "branches": getattr(args, "max_branches", 100),
-            "file_bytes": args.max_file_bytes,
-        },
+        # limits / options 是**给全量检查（fullcheck）用的自述信息**，见
+        # build_meta_self_description 的说明。
+        **build_meta_self_description(args, incremental),
     }
 
     # --- tags & releases ---
@@ -2785,7 +2860,30 @@ def main():
                     help="多仓库总览根目录：导出完成后把本项目登记进该目录的 repos.js，"
                          "并在缺文件时铺好总览入口页。必须是 --out 的上级目录。"
                          "不传则完全不改动上级目录")
+    ap.add_argument("--check-full", action="store_true",
+                    help="不导出，改为检查 --out 指向的镜像包是否完整（联网比对远端），"
+                         "结果写到包里 log/ 下的 full-check.json / full-check.md")
+    ap.add_argument("--check-offline", action="store_true",
+                    help="配合 --check-full：只查包自身的空洞与历史断链，不联网")
     args = ap.parse_args()
+
+    if args.check_full:
+        # 检查模式：不创建目录、不写 data/*.js，只读现有包并写两份报告
+        import fullcheck
+
+        if not args.out:
+            log("错误: --check-full 必须配合 --out 指定要检查的镜像包目录")
+            sys.exit(1)
+        try:
+            report = fullcheck.run(args)
+        except ExportCancelled:
+            log("\n已中断检查")
+            raise
+        except KeyboardInterrupt:
+            log("\n已取消")
+            sys.exit(130)
+        # 结论不完整时用非零退出码，便于脚本里判断（0=完整/无问题）
+        sys.exit(0 if (report.get("summary") or {}).get("status") == "complete" else 2)
 
     if not args.out:
         slug = args.repo.replace("/", "-")

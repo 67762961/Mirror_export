@@ -383,6 +383,22 @@ _EXC_LINE_RE = re.compile(r"^(?:[A-Za-z_][\w.]*)?(?:Error|Exception)\b")
 _CACHE_FAIL_RE = re.compile(r"^\[缓存\]\s*组合「.*」保存失败[：:]")
 # 组合重命名的成功行文案是「组合「旧」已重命名为「新」」，与其余 `已XX组合` 语序相反
 _RENAME_RE = re.compile(r"^组合「.*」已重命名为「")
+# 全量检查的日志行（fullcheck.render_text）：**每一行都以 `[检查]` 开头**，
+# 正文里是仓库名、文件路径、缺失 sha 等**上游可控文本**，绝不能让关键词规则去读它。
+# 与进度行同理，认出来后直接按 info 着色（问题行仍由 `[warn]` 前缀走 warn）。
+_CHECK_RE = re.compile(r"^\[检查\](\s|$)")
+# 检查总结行（`fullcheck.brief()` 的两句话）要**按结论着色**：
+# 有漏是黄、通过是绿、判不了是蓝。级别由行首的固定标记决定，不看正文 ——
+# 正文里是仓库名 / 路径 / 缺失 sha 等上游可控文本（issue #28 的教训）。
+#   `[检查·注意]`  → warn    （镜像不完整）
+#   `[检查·通过]`  → success （全量通过）
+#   `[检查·未知]`  → cache   （拿不到远端数据；用青紫色与"通过"区分开）
+_CHECK_NOTICE_RE = re.compile(r"^\[检查·(注意|通过|未知)\](\s|$)")
+_CHECK_NOTICE_LEVEL = {
+    "注意": LOG_WARN,
+    "通过": LOG_SUCCESS,
+    "未知": LOG_CACHE,
+}
 
 
 def classify_log_line(line: str) -> str:
@@ -405,9 +421,11 @@ def classify_log_line(line: str) -> str:
        上游可控文本（commit 首行 / PR 标题 / tag / 文件路径），让任何关键词规则去读它
        都会把「上游文案」变成「日志级别」（issue #28 的第二种表现：带「导出完成后恢复」
        的 commit 被标成成功绿）；
-    2. 行首 error 前缀其次 —— `[缓存] ... 保存失败：xxx` 要让写盘失败一眼可见；
-    3. `[warn]` 必须排在缓存/成功判定之前，`[warn] xx 失败` 不能被误升级成 error；
-    4. 成功判定**只看行首**（`_SUCCESS_PREFIXES`），不做子串匹配。
+    2. **`[检查]` 行紧随其后**：全量检查的每一行都以它开头，正文同样是仓库名 / 路径 /
+       缺失 sha 这类上游可控文本；
+    3. 行首 error 前缀其次 —— `[缓存] ... 保存失败：xxx` 要让写盘失败一眼可见；
+    4. `[warn]` 必须排在缓存/成功判定之前，`[warn] xx 失败` 不能被误升级成 error；
+    5. 成功判定**只看行首**（`_SUCCESS_PREFIXES`），不做子串匹配。
     """
     text = (line or "").strip()
     if not text:
@@ -415,6 +433,18 @@ def classify_log_line(line: str) -> str:
 
     # 进度行最先判：note 里是上游可控文本，任何关键词规则都不许读它（见块注释）
     if _PROGRESS_RE.match(text):
+        return LOG_INFO
+
+    # 检查总结行要**先于** `[检查]` 判：它是 `[检查·注意]` 这种带语义的变体，
+    # 若先被 `_CHECK_RE` 认成普通进度行，黄/绿/蓝就没了。
+    m = _CHECK_NOTICE_RE.match(text)
+    if m:
+        return _CHECK_NOTICE_LEVEL[m.group(1)]
+
+    # 全量检查的日志行同理：行首固定 `[检查]`，正文里是仓库名 / 文件路径 /
+    # 缺失 sha 等上游可控文本，一旦落到下面的关键词规则里就会被误染。
+    # 放在这里而不是放到末尾，是为了让它**先于**任何未来的新规则生效。
+    if _CHECK_RE.match(text):
         return LOG_INFO
 
     if text.startswith(_ERROR_PREFIXES):
