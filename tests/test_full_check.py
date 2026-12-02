@@ -273,6 +273,272 @@ class OfflineItemsTest(unittest.TestCase):
         self.assertEqual(items["files"]["status"], fc.ST_INCOMPLETE)
 
 
+class LastPageParsingTest(unittest.TestCase):
+    """C4：Link 头解析。取不到就返回 None，绝不猜。"""
+
+    def test_parses_rel_last(self):
+        link = ('<https://api.github.com/repos/o/r/commits?per_page=1&page=2>; rel="next", '
+                '<https://api.github.com/repos/o/r/commits?per_page=1&page=151>; rel="last"')
+        self.assertEqual(fc.last_page_from_link(link), 151)
+
+    def test_returns_none_without_rel_last(self):
+        # 实测 /issues 就是这个形状（游标分页）：只有 rel="next"，没有 rel="last"
+        link = ('<https://api.github.com/repos/o/r/issues?per_page=1'
+                '&after=Y3Vyc29yOnYyOpLPAAAB>; rel="next"')
+        self.assertIsNone(fc.last_page_from_link(link))
+
+    def test_returns_none_on_empty(self):
+        self.assertIsNone(fc.last_page_from_link(""))
+        self.assertIsNone(fc.last_page_from_link(None))
+
+    def test_header_lookup_is_case_insensitive(self):
+        # http_get 返回 dict(resp.headers)，键的大小写由服务端决定（实测是 Link）
+        self.assertEqual(fc._header({"Link": "x"}, "link"), "x")
+        self.assertEqual(fc._header({"link": "y"}, "Link"), "y")
+        self.assertEqual(fc._header({}, "Link"), "")
+
+
+class RemoteTotalsTest(unittest.TestCase):
+    """C4：GraphQL 优先，REST 兜底，拿不到就是 None。"""
+
+    def test_graphql_success_fills_all_six(self):
+        payload = {"data": {"repository": {
+            "issues": {"totalCount": 4},
+            "pullRequests": {"totalCount": 29},
+            "releases": {"totalCount": 4},
+            "tags": {"totalCount": 4},
+            "branches": {"totalCount": 1},
+            "defaultBranchRef": {"target": {"history": {"totalCount": 151}}},
+        }}}
+        with _patch(fc.ex, "graphql_post", lambda *a, **k: payload):
+            totals = fc.probe_remote_totals("o/r", "t")
+        self.assertEqual(totals, {"commits": 151, "prs": 29, "issues": 4,
+                                  "tags": 4, "releases": 4, "branches": 1})
+
+    def test_graphql_failure_falls_back_to_rest_and_leaves_issues_unknown(self):
+        def boom(*a, **k):
+            raise RuntimeError("graphql down")
+
+        link = '<https://x?per_page=1&page=7>; rel="last"'
+
+        def fake_get(url, token, **kw):
+            if "/issues" in url:
+                # 游标分页：没有 rel="last"，只能记 unknown
+                return [], {"Link": '<https://x?per_page=1&page=2>; rel="next"'}
+            return [], {"Link": link}
+
+        with _patch(fc.ex, "graphql_post", boom), _patch(fc.ex, "http_get", fake_get):
+            totals = fc.probe_remote_totals("o/r", "t")
+        self.assertEqual(totals["issues"], None)   # 不猜
+        self.assertEqual(totals["prs"], 7)
+        self.assertEqual(totals["commits"], 7)
+
+    def test_everything_down_gives_all_none(self):
+        def boom(*a, **k):
+            raise RuntimeError("down")
+
+        with _patch(fc.ex, "graphql_post", boom), _patch(fc.ex, "http_get", boom):
+            totals = fc.probe_remote_totals("o/r", "t")
+        self.assertTrue(all(v is None for v in totals.values()))
+
+
+class RemoteMergeTest(unittest.TestCase):
+    """C4：把远端总数并进条目时的三态判定。"""
+
+    def _facts(self, counts, limits=None, options=None):
+        return {
+            "counts": dict(counts),
+            "limits": limits or {},
+            "options": options or {},
+        }
+
+    def test_local_ge_remote_is_complete(self):
+        facts = self._facts({"prs": 29, "issues": 4, "tags": 4, "releases": 4,
+                             "branches": 1, "commits": 151})
+        items = fc.apply_remote_totals({}, {"prs": 29, "issues": 4, "tags": 4,
+                                            "releases": 4, "branches": 1, "commits": 151},
+                                       facts)
+        for key in ("prs", "issues", "tags", "releases", "branches", "commits"):
+            self.assertEqual(items[key]["status"], fc.ST_COMPLETE, key)
+
+    def test_remote_none_is_unknown_not_complete(self):
+        facts = self._facts({"prs": 10, "issues": 0, "tags": 0, "releases": 0,
+                             "branches": 0, "commits": 5})
+        items = fc.apply_remote_totals({}, {k: None for k in
+                                            ("prs", "issues", "tags", "releases", "branches", "commits")},
+                                       facts)
+        self.assertEqual(items["prs"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(items["commits"]["status"], fc.ST_UNKNOWN)
+
+    def test_limit_hit_is_reported_with_limit_value(self):
+        facts = self._facts({"prs": 10}, limits={"prs": 10})
+        items = fc.apply_remote_totals({}, {"prs": 29}, facts)
+        self.assertEqual(items["prs"]["status"], fc.ST_INCOMPLETE)
+        self.assertIn("撞上限", items["prs"]["reason"])
+        self.assertIn("--max-prs=10", items["prs"]["reason"])
+        self.assertIn("29", items["prs"]["hint"])
+
+    def test_short_without_limit_hit_is_still_incomplete(self):
+        facts = self._facts({"prs": 20}, limits={"prs": 80})
+        items = fc.apply_remote_totals({}, {"prs": 29}, facts)
+        self.assertEqual(items["prs"]["status"], fc.ST_INCOMPLETE)
+        self.assertNotIn("撞上限", items["prs"]["reason"])
+
+    def test_zero_limit_means_unlimited_not_a_hit(self):
+        # CLI 的 0 = 全部；不能因为「0 <= 本地条数」就判成撞上限
+        facts = self._facts({"prs": 20}, limits={"prs": 0})
+        items = fc.apply_remote_totals({}, {"prs": 29}, facts)
+        self.assertNotIn("撞上限", items["prs"]["reason"])
+
+    def test_offline_incomplete_wins_over_remote_complete(self):
+        # 断链是比条数更硬的证据：远端数补齐时不能把它改回 complete
+        facts = self._facts({"commits": 146}, limits={})
+        items = {"commits": fc._item("commits", local=146, status=fc.ST_INCOMPLETE,
+                                     reason="断链", missing=["x"])}
+        fc.apply_remote_totals(items, {"commits": 146}, facts)
+        self.assertEqual(items["commits"]["status"], fc.ST_INCOMPLETE)
+        self.assertEqual(items["commits"]["remote"], 146)
+
+    def test_no_branches_marks_skipped(self):
+        facts = self._facts({"branches": 0}, options={"no_branches": True})
+        items = fc.apply_remote_totals({}, {"branches": 5}, facts)
+        self.assertEqual(items["branches"]["status"], fc.ST_SKIPPED)
+
+
+class CompareDiffTest(unittest.TestCase):
+    """C5：提交差集走 compare（total_commits 精确、支持翻页）。"""
+
+    def test_missing_shas_are_collected(self):
+        pages = [
+            {"total_commits": 3, "ahead_by": 3, "status": "ahead",
+             "commits": [{"sha": _sha(i)} for i in (1, 2, 3)]},
+        ]
+        calls = []
+
+        def fake_get(url, token, **kw):
+            calls.append(url)
+            return pages[0], {}
+
+        with _patch(fc.ex, "http_get", fake_get):
+            r = fc.diff_commits("o/r", "t", base_sha=_sha(100), head_ref="main")
+        self.assertEqual(r["missing"], [_sha(1), _sha(2), _sha(3)])
+        self.assertEqual(r["missing_count"], 3)
+        self.assertFalse(r["truncated"])
+        self.assertEqual(len(calls), 1)
+
+    def test_pagination_collects_all_pages(self):
+        page1 = {"total_commits": 250, "ahead_by": 250, "status": "ahead",
+                 "commits": [{"sha": _sha(i)} for i in range(1, 101)]}
+        page2 = {"total_commits": 250, "ahead_by": 250, "status": "ahead",
+                 "commits": [{"sha": _sha(i)} for i in range(101, 201)]}
+        page3 = {"total_commits": 250, "ahead_by": 250, "status": "ahead",
+                 "commits": [{"sha": _sha(i)} for i in range(201, 251)]}
+        seq = iter([page1, page2, page3])
+
+        with _patch(fc.ex, "http_get", lambda url, token, **kw: (next(seq), {})):
+            r = fc.diff_commits("o/r", "t", base_sha=_sha(999), head_ref="main")
+        # 实测 compare 单页最多 100 条（per_page=100），三页凑齐 250
+        self.assertEqual(len(r["missing"]), 250)
+        self.assertEqual(r["missing_count"], 250)
+        self.assertFalse(r["truncated"])
+
+    def test_capped_pages_report_truncated_without_fake_zero(self):
+        # 每页都满 100 条、翻到上限还没追平 total：必须报 truncated 且带上总数，
+        # 绝不能因为「没翻完」就说「缺 0 条」
+        page_no = {"n": 0}
+
+        def fake_get(url, token, **kw):
+            page_no["n"] += 1
+            base = (page_no["n"] - 1) * 100
+            return {"total_commits": 9999, "ahead_by": 9999, "status": "ahead",
+                    "commits": [{"sha": _sha(base + i)} for i in range(1, 101)]}, {}
+
+        with _patch(fc.ex, "http_get", fake_get):
+            r = fc.diff_commits("o/r", "t", base_sha=_sha(99999), head_ref="main")
+        self.assertTrue(r["truncated"])
+        self.assertEqual(r["missing_count"], 9999)
+        self.assertEqual(len(r["missing"]), fc.COMPARE_PER_PAGE * fc.COMPARE_MAX_PAGES)
+        self.assertEqual(page_no["n"], fc.COMPARE_MAX_PAGES)
+
+    def test_identical_base_and_head(self):
+        r = fc.diff_commits("o/r", "t", base_sha=_sha(1), head_ref=_sha(1))
+        self.assertEqual(r["missing"], [])
+        self.assertFalse(r["truncated"])
+
+    def test_http_error_is_reported_not_swallowed(self):
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+
+        with _patch(fc.ex, "http_get", boom):
+            r = fc.diff_commits("o/r", "t", base_sha=_sha(1), head_ref="main")
+        self.assertIn("boom", r["error"])
+
+
+class RemoteTreeDiffTest(unittest.TestCase):
+    """C5：文件/图片差集以**本地导出的 tip** 为基准，不是远端 HEAD。"""
+
+    def _facts(self, paths=(), images=()):
+        tree = [{"path": p, "type": "blob", "sha": "s", "size": 1} for p in paths]
+        tree += [{"path": p, "type": "blob", "sha": "s", "size": 1} for p in images]
+        return {
+            "data": {"files": {"tree": tree}},
+            "files": {"paths": set(paths) | set(images)},
+        }
+
+    def test_missing_paths_are_remote_minus_local(self):
+        facts = self._facts(paths=["a.py"], images=["img/old.png"])
+        remote = {"tree": [
+            {"path": "a.py", "type": "blob"},
+            {"path": "img/old.png", "type": "blob"},
+            {"path": "b.py", "type": "blob"},
+        ], "truncated": False}
+        diff = fc.diff_remote_tree(remote, facts)
+        self.assertEqual(diff["missing_paths"], ["b.py"])
+        self.assertEqual(diff["missing_images"], [])
+        self.assertEqual(diff["extra_paths"], [])
+
+    def test_extra_local_is_not_counted_as_missing(self):
+        # 上游删了文件、本地还留着：不算「缺」，只作提示
+        facts = self._facts(paths=["a.py", "gone.py"])
+        remote = {"tree": [{"path": "a.py", "type": "blob"}], "truncated": False}
+        diff = fc.diff_remote_tree(remote, facts)
+        self.assertEqual(diff["missing_paths"], [])
+        self.assertEqual(diff["extra_paths"], ["gone.py"])
+
+    def test_missing_images_detected(self):
+        facts = self._facts(paths=["a.py"], images=["img/old.png"])
+        remote = {"tree": [
+            {"path": "a.py", "type": "blob"},
+            {"path": "img/old.png", "type": "blob"},
+            {"path": "img/new.png", "type": "blob"},
+        ], "truncated": False}
+        diff = fc.diff_remote_tree(remote, facts)
+        self.assertEqual(diff["missing_images"], ["img/new.png"])
+
+    def test_skipped_dirs_are_ignored(self):
+        facts = self._facts(paths=["a.py"])
+        remote = {"tree": [
+            {"path": "a.py", "type": "blob"},
+            {"path": "node_modules/x.js", "type": "blob"},
+            {"path": ".git/config", "type": "blob"},
+        ], "truncated": False}
+        diff = fc.diff_remote_tree(remote, facts)
+        self.assertEqual(diff["missing_paths"], [])
+
+    def test_tree_at_uses_local_tip(self):
+        seen = []
+
+        def fake_get(url, token, **kw):
+            seen.append(url)
+            return {"tree": [{"path": "a.py", "type": "blob"}], "truncated": False}, {}
+
+        with _patch(fc.ex, "http_get", fake_get):
+            fc.fetch_tree_at("o/r", "t", _sha(7))
+        # 基准必须是传进来的本地 tip，不能被换成 HEAD
+        self.assertIn(_sha(7), seen[0])
+        self.assertNotIn("/trees/HEAD", seen[0])
+
+
 
 if __name__ == "__main__":
     unittest.main()

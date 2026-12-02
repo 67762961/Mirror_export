@@ -437,3 +437,433 @@ def offline_items(facts: dict) -> dict:
     return items
 
 
+# ---------------------------------------------------------------- 远端总数
+
+# 一条 GraphQL 查询拿全 6 项总数：GraphQL 只花 1 个配额点，REST 每个端点各 1 次。
+# **issues 只能用 GraphQL**：REST `/issues` 是游标分页（`after=…`），实测响应里
+# 没有 `Link: … rel="last"`，靠它算总数会静默拿到「不知道」。
+_REMOTE_TOTALS_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    issues { totalCount }
+    pullRequests { totalCount }
+    releases { totalCount }
+    tags: refs(refPrefix: "refs/tags/") { totalCount }
+    branches: refs(refPrefix: "refs/heads/") { totalCount }
+    defaultBranchRef { target { ... on Commit { history { totalCount } } } }
+  }
+}
+"""
+
+
+def _header(headers: dict, name: str) -> str:
+    """大小写不敏感地取响应头。
+
+    `http_get` 返回的是 `dict(resp.headers)`，键的大小写由服务端决定
+    （实测是 `Link`），不能假设小写。
+    """
+    low = name.lower()
+    for k, v in (headers or {}).items():
+        if str(k).lower() == low:
+            return str(v)
+    return ""
+
+
+def last_page_from_link(link_header: str) -> int | None:
+    """从 `Link: <…&page=7>; rel="last"` 里取出最后一页页号。
+
+    取不到返回 None —— **绝不猜**。调用方拿到 None 时该项只能记 unknown。
+    """
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        if 'rel="last"' not in part and "rel=last" not in part:
+            continue
+        m = re.search(r"[?&]page=(\d+)", part)
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def probe_remote_totals(repo: str, token: str) -> dict:
+    """拿远端「当前一共有多少」，返回 {key: 数量或 None}。
+
+    GraphQL 优先（1 个点拿全 6 项）。失败时 REST `Link` 兜底，逐项降级：
+    拿不到的项留 None，**不拿本地条数顶上**——那会把「不知道」伪装成「完整」。
+    """
+    owner, _, name = (repo or "").partition("/")
+    totals = {
+        "commits": None, "prs": None, "issues": None,
+        "tags": None, "releases": None, "branches": None,
+    }
+    if owner and name:
+        try:
+            obj = ex.graphql_post(token, _REMOTE_TOTALS_QUERY,
+                                  {"owner": owner, "name": name})
+            node = ((obj or {}).get("data") or {}).get("repository") or {}
+            if node:
+                totals["issues"] = _tc(node.get("issues"))
+                totals["prs"] = _tc(node.get("pullRequests"))
+                totals["releases"] = _tc(node.get("releases"))
+                totals["tags"] = _tc(node.get("tags"))
+                totals["branches"] = _tc(node.get("branches"))
+                dbr = node.get("defaultBranchRef") or {}
+                target = dbr.get("target") or {}
+                totals["commits"] = _tc((target.get("history") or {}))
+                return totals
+        except Exception as e:  # noqa: BLE001 - 降级到 REST，不中断检查
+            ex.log(f"  [warn] 检查: GraphQL 取远端总数失败（改用 REST 兜底）: {e}")
+
+    totals.update(_rest_totals(repo, token))
+    return totals
+
+
+def _tc(block) -> int | None:
+    """GraphQL `{ totalCount: N }` → N；结构不对返回 None。"""
+    if not isinstance(block, dict):
+        return None
+    v = block.get("totalCount")
+    return int(v) if isinstance(v, int) else None
+
+
+# REST 兜底：每项发一次 per_page=1 请求读 `Link` 的最后一页。
+# issues 端点没有 rel="last"（游标分页），因此**不在兜底清单里**——它只能靠 GraphQL。
+_REST_TOTAL_ENDPOINTS = {
+    "commits": "/repos/{repo}/commits?sha={branch}",
+    "prs": "/repos/{repo}/pulls?state=all",
+    "tags": "/repos/{repo}/tags",
+    "releases": "/repos/{repo}/releases",
+    "branches": "/repos/{repo}/branches",
+}
+
+
+def _rest_totals(repo: str, token: str, branch: str = "") -> dict:
+    """逐项读 `Link: rel="last"` 的页号当作总数。拿不到的项保持 None。"""
+    out = {}
+    for key, path in _REST_TOTAL_ENDPOINTS.items():
+        url = ex.API + path.format(repo=repo, branch=branch or "HEAD")
+        sep = "&" if "?" in url else "?"
+        try:
+            _, headers = ex.http_get(f"{url}{sep}per_page=1", token)
+            page = last_page_from_link(_header(headers, "Link"))
+            out[key] = page  # per_page=1 时最后一页页号就是条数
+        except Exception as e:  # noqa: BLE001 - 单项失败不影响其它项
+            ex.log(f"  [warn] 检查: REST 探测 {key} 总数失败: {e}")
+            out[key] = None
+    return out
+
+
+# ---------------------------------------------------------------- 合并判定
+
+# 「条数类」条目 → limits 里对应的上限字段名。上限为 0 表示不限。
+_COUNT_LIMIT_KEYS = {
+    "prs": "prs",
+    "issues": "issues",
+    "tags": "tags",
+    "releases": "tags",      # releases 与 tags 共用 --max-tags
+    "branches": "branches",
+}
+
+
+def _limit_hit(limits: dict, key: str, local: int) -> bool:
+    """本地条数是否正好撞在上限上（= 极可能是因为上限被截断）。"""
+    field = _COUNT_LIMIT_KEYS.get(key)
+    if not field:
+        return False
+    limit = limits.get(field)
+    if not isinstance(limit, int) or limit <= 0:
+        return False          # 0 / 缺失 = 不限，不作为「撞上限」的证据
+    return local >= limit
+
+
+def apply_remote_totals(items: dict, totals: dict, facts: dict) -> dict:
+    """把远端总数并进离线条目，得到最终状态（就地修改并返回 items）。
+
+    合并规则（顺序很重要）：
+    1. 离线已经判成 `incomplete` 的**不要被覆盖** —— 断链、空洞是比条数更硬的证据；
+    2. 用户主动跳过的保持 `skipped`；
+    3. 远端拿不到（None）→ `unknown`，**绝不拿本地条数顶上**；
+    4. 本地 ≥ 远端 → `complete`；
+    5. 本地 < 远端 → `incomplete`，并区分「撞上限」与「就是少」。
+    """
+    limits = facts.get("limits") or {}
+    options = facts.get("options") or {}
+
+    for key in ("prs", "issues", "tags", "releases", "branches"):
+        local = facts["counts"].get(key, 0)
+        remote = totals.get(key)
+        current = items.get(key)
+
+        if key == "branches" and options.get("no_branches"):
+            items[key] = _item(key, local=local, remote=remote, status=ST_SKIPPED,
+                               reason="导出时用了 --no-branches，分支数据本就没导")
+            continue
+        if current is not None and current["status"] == ST_INCOMPLETE:
+            # 已经有了更硬的证据（目前只可能是别的规则判的），补上远端数就够
+            current["remote"] = remote
+            continue
+
+        if remote is None:
+            items[key] = _item(
+                key, local=local, remote=None, status=ST_UNKNOWN,
+                reason="拿不到远端总数（GraphQL 与 REST 兜底都没给出数字），无法判断是否完整",
+            )
+            continue
+
+        if local >= remote:
+            items[key] = _item(key, local=local, remote=remote, status=ST_COMPLETE,
+                               reason=f"本地 {local} / 远端 {remote}，齐")
+            continue
+
+        gap = remote - local
+        limit_field = _COUNT_LIMIT_KEYS.get(key)
+        if _limit_hit(limits, key, local):
+            limit_val = limits.get(limit_field)
+            items[key] = _item(
+                key, local=local, remote=remote, status=ST_INCOMPLETE,
+                reason=f"撞上限：--max-{limit_field.replace('_', '-')}={limit_val}，"
+                       f"远端共 {remote}，少 {gap}",
+                hint=f"把该上限调到 {remote}（或 0=全部）再导一次；增量不会重下已有内容",
+                fix_param=limit_field,
+                fix_value=remote,
+            )
+        else:
+            items[key] = _item(
+                key, local=local, remote=remote, status=ST_INCOMPLETE,
+                reason=f"本地 {local} / 远端 {remote}，少 {gap}（当前上限没撞到，可能是多轮之间新增的）",
+                hint="再导出一轮即可追平；增量不会重下已有内容",
+                fix_param=limit_field if limit_field else "",
+                fix_value=remote,
+            )
+
+    # commits 单独处理：离线判的是「历史有没有断」，远端比的是「有没有落后」
+    local_c = facts["counts"].get("commits", 0)
+    remote_c = totals.get("commits")
+    cur = items.get("commits")
+    if cur is not None and cur["status"] == ST_INCOMPLETE:
+        # 断链是硬证据，保留；把远端数字补上便于阅读
+        cur["remote"] = remote_c
+    elif remote_c is None:
+        items["commits"] = _item(
+            "commits", local=local_c, remote=None, status=ST_UNKNOWN,
+            reason="拿不到远端提交总数，无法判断是否追平（离线已确认历史无断链）",
+        )
+    elif local_c >= remote_c:
+        items["commits"] = _item(
+            "commits", local=local_c, remote=remote_c, status=ST_COMPLETE,
+            reason=(cur["reason"] if cur else "") + f"；本地 {local_c} / 远端 {remote_c}，已追平",
+        )
+    else:
+        items["commits"] = _item(
+            "commits", local=local_c, remote=remote_c, status=ST_INCOMPLETE,
+            reason=f"落后远端 {remote_c - local_c} 条（本地 {local_c} / 远端 {remote_c}）",
+            hint="再导出一轮会从 HEAD 往回补齐；缓存无限累积，旧提交不会丢",
+            fix_param="max_commits",
+            fix_value=remote_c,
+        )
+    return items
+
+
+# ---------------------------------------------------------------- 三路差集
+
+# compare 的单次返回上限：实测 `commits[]` 最多 250 条、且支持 per_page/page 翻页。
+# 这里按每页 100 条翻 5 页 = 500 条封顶 —— 本地落后 500 条以上时「再导一轮」
+# 本来就是唯一合理建议，列清单没有意义，只报数字。
+COMPARE_PER_PAGE = 100
+COMPARE_MAX_PAGES = 5
+
+
+def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
+    """用 compare 列出「远端有、本地没有」的提交。
+
+    为什么用 compare 而不是翻 commits 列表：compare 的 `total_commits` 精确，
+    且 `commits[]` 直接就是要的那段区间；再配合 `per_page/page` 翻页即可。
+    compare 的 `commits[]` 不含 merge 的**两侧**全量，但对「本地 tip → 远端 HEAD」
+    这条主干线足够。
+
+    返回 {missing, missing_count, truncated, ahead_by, status}；
+    出错时 `error` 字段带上原因，调用方据此把该项记成 unknown。
+    """
+    if not base_sha or not head_ref:
+        return {"missing": [], "missing_count": 0, "truncated": False, "error": "缺少比对基准"}
+    if base_sha == head_ref:
+        return {"missing": [], "missing_count": 0, "truncated": False, "ahead_by": 0,
+                "status": "identical"}
+    collected: list = []
+    total = None
+    ahead = None
+    state = None
+    truncated = False
+    for page in range(1, COMPARE_MAX_PAGES + 1):
+        url = (f"{ex.API}/repos/{repo}/compare/"
+               f"{urllib.parse.quote(base_sha)}...{urllib.parse.quote(head_ref)}"
+               f"?per_page={COMPARE_PER_PAGE}&page={page}")
+        try:
+            raw, _ = ex.http_get(url, token)
+        except Exception as e:  # noqa: BLE001 - 单项失败不影响其它条目
+            return {"missing": collected, "missing_count": total if total is not None else len(collected),
+                    "truncated": True, "error": str(e)}
+        batch = [c for c in (raw.get("commits") or []) if isinstance(c, dict)]
+        if total is None:
+            total = raw.get("total_commits")
+            ahead = raw.get("ahead_by")
+            state = raw.get("status")
+        collected.extend(c.get("sha") for c in batch if c.get("sha"))
+        if len(batch) < COMPARE_PER_PAGE:
+            break
+        if total is not None and len(collected) >= total:
+            break
+    # 去重（compare 分页偶尔在边界上重复一条）
+    seen: set = set()
+    missing = []
+    for sha in collected:
+        if sha and sha not in seen:
+            seen.add(sha)
+            missing.append(sha)
+    declared = total if isinstance(total, int) else len(missing)
+    if len(missing) < declared:
+        truncated = True
+    return {
+        "missing": missing,
+        "missing_count": declared,
+        "truncated": truncated,
+        "ahead_by": ahead,
+        "status": state,
+    }
+
+
+def fetch_tree_at(repo: str, token: str, ref: str) -> dict | None:
+    """取某个 ref 的完整文件树。
+
+    **基准必须是本地导出时的 tip**，不是远端 HEAD：拿远端 HEAD 去比本地，
+    只要远端往前推一次，本地就「少了一堆文件」——那是假缺失，用户会被误导。
+    取不到返回 None（调用方记 unknown）。
+    """
+    if not ref:
+        return None
+    url = (f"{ex.API}/repos/{repo}/git/trees/"
+           f"{urllib.parse.quote(ref)}?recursive=1")
+    try:
+        raw, _ = ex.http_get(url, token)
+    except Exception as e:  # noqa: BLE001
+        ex.log(f"  [warn] 检查: 取远端文件树失败: {e}")
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return {"tree": raw.get("tree") or [], "truncated": bool(raw.get("truncated"))}
+
+
+def _skipped_dir(path: str) -> bool:
+    """与导出口径一致：这些目录不参与文件/图片统计。"""
+    return any(path.startswith(p) or f"/{p}" in f"/{path}" for p in ex.SKIP_DIR_PREFIX)
+
+
+def diff_remote_tree(remote_tree: dict, facts: dict) -> dict:
+    """远端树 vs 本地树：谁多谁少，以及图片的对应情况。
+
+    注意方向：会话里的「缺」指的是**远端有、本地没有**（该导没导）。
+    「本地有、远端没有」通常是上游删了，只作提示，不算不完整。
+    """
+    tree = [t for t in (remote_tree.get("tree") or []) if isinstance(t, dict)]
+    remote_blobs = {
+        t["path"] for t in tree
+        if t.get("type") == "blob" and t.get("path") and not _skipped_dir(t["path"])
+    }
+    local_paths = facts["files"]["paths"]
+    remote_truncated = bool(remote_tree.get("truncated"))
+
+    missing = sorted(remote_blobs - local_paths)
+    extra = sorted(local_paths - remote_blobs)
+
+    remote_imgs = {
+        t["path"] for t in tree
+        if t.get("type") == "blob" and t.get("path")
+        and Path(t["path"]).suffix.lower() in ex.IMAGE_EXT
+        and not _skipped_dir(t["path"])
+    }
+    local_imgs = set()
+    for t in (facts["data"].get("files") or {}).get("tree") or []:
+        if not isinstance(t, dict) or t.get("type") != "blob" or not t.get("path"):
+            continue
+        if Path(t["path"]).suffix.lower() in ex.IMAGE_EXT:
+            local_imgs.add(t["path"])
+
+    return {
+        "remote_blobs": len(remote_blobs),
+        "remote_truncated": remote_truncated,
+        "missing_paths": missing,
+        "extra_paths": extra,
+        "missing_images": sorted(remote_imgs - local_imgs),
+    }
+
+
+def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
+    """把三路差集的**具体清单**并进条目（只在确凿时才覆盖原因文案）。"""
+    # -- commits：compare 给出具体缺哪几条 --
+    commit_diff = diffs.get("commits") or {}
+    cur = items.get("commits")
+    if commit_diff.get("error"):
+        # compare 失败：只降级到「拿不到清单」，不推翻已有的条数结论
+        if cur is not None and cur["status"] == ST_COMPLETE and not commit_diff.get("missing"):
+            items["commits"] = _item(
+                "commits", local=cur["local"], remote=cur.get("remote"), status=ST_UNKNOWN,
+                reason=f"远端比对失败，无法确认是否落后：{commit_diff['error']}",
+            )
+    elif commit_diff.get("missing"):
+        missing = commit_diff["missing"]
+        total = commit_diff.get("missing_count") or len(missing)
+        reason = f"远端比本地多 {total} 条提交"
+        if commit_diff.get("truncated"):
+            reason += "（只列出前 %d 条）" % min(len(missing), MISSING_KEEP)
+        items["commits"] = _item(
+            "commits", local=cur["local"] if cur else facts["counts"]["commits"],
+            remote=cur.get("remote") if cur else None,
+            status=ST_INCOMPLETE, reason=reason, missing=missing,
+            hint="再导出一轮会从 HEAD 往回补齐；缓存无限累积，旧提交不会丢",
+            fix_param="max_commits",
+            fix_value=(cur.get("remote") if cur else None),
+        )
+
+    # -- files：远端树有、本地树没有的路径 --
+    tree_diff = diffs.get("tree") or {}
+    if tree_diff:
+        cur_files = items.get("files")
+        if tree_diff.get("missing_paths"):
+            items["files"] = _item(
+                "files", local=(cur_files or {}).get("local"),
+                remote=(cur_files or {}).get("remote"),
+                status=ST_INCOMPLETE,
+                reason=f"远端有 {len(tree_diff['missing_paths'])} 个文件本地没有"
+                       f"（远端树共 {tree_diff['remote_blobs']} 个文件）",
+                missing=tree_diff["missing_paths"],
+                hint="再导出一轮即可补齐；文件内容按 blob sha 增量，不会重下未变的文件",
+            )
+        elif cur_files is not None and cur_files["status"] != ST_INCOMPLETE:
+            # 本地覆盖了远端全部文件：把「远端有而本地没有 = 0」写清楚。
+            # **不要**用 remote_blobs 覆盖 local/remote —— 那两个数的口径是
+            # 「文本条数」，remote_blobs 是「全部 blob 数」，混着看会得到
+            # 「本地 28 / 远端 35」这种自相矛盾的一行。
+            cur_files["reason"] = (cur_files.get("reason") or "") + \
+                f"；远端树 {tree_diff.get('remote_blobs')} 个 blob 全部覆盖"
+            if tree_diff.get("extra_paths"):
+                cur_files["reason"] += f"（本地另有 {len(tree_diff['extra_paths'])} 个上游已删除的文件）"
+
+        # -- images：远端树里的图片本地缺哪些 --
+        cur_img = items.get("images")
+        miss_img = tree_diff.get("missing_images") or []
+        if miss_img:
+            items["images"] = _item(
+                "images", local=(cur_img or {}).get("local"),
+                remote=(cur_img or {}).get("remote"),
+                status=ST_INCOMPLETE,
+                reason=f"远端树里有 {len(miss_img)} 张图片本地没有"
+                       f"（远端树共 {tree_diff['remote_blobs']} 个 blob）",
+                missing=miss_img,
+                hint="再导出一轮即可；图片按 blob sha 增量，未变的不重下",
+            )
+    return items
+
+
