@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPen, QTextCharFormat, QTextCursor
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
+                         QPainterPath, QPen, QTextCharFormat, QTextCursor)
 from PyQt6.QtWidgets import QHBoxLayout, QLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     Action,
@@ -11,6 +12,8 @@ from qfluentwidgets import (
     CaptionLabel,
     CheckBox,
     FluentIcon,
+    InfoBar,
+    InfoBarPosition,
     LineEdit,
     MessageBoxBase,
     PlainTextEdit,
@@ -39,13 +42,32 @@ from .theme import (
     GAP,
     LABEL_WIDTH,
     LOG_MAX_LINES,
+    NOTICE_BAR_W,
+    NOTICE_BODY_GAP,
+    NOTICE_BTN_H,
+    NOTICE_CLOSE,
+    NOTICE_CLOSE_MARGIN,
+    NOTICE_ICON,
+    NOTICE_ICON_GAP,
+    NOTICE_PAD_B,
+    NOTICE_PAD_L,
+    NOTICE_PAD_R,
+    NOTICE_PAD_T,
+    NOTICE_RADIUS,
+    NOTICE_TEXT_BTN_GAP,
+    NOTICE_TITLE_GAP,
     PCT_WIDTH,
     ROW_SPACING,
     STAGES_WIDTH,
     interrupt_button_qss,
     log_color,
     log_font,
+    notice_colors,
 )
+
+# 提示条字号：标题比正文大半号，与设计稿一致（14 / 13 px）
+NOTICE_TITLE_FONT_PX = 14
+NOTICE_BODY_FONT_PX = 13
 
 
 class FocusCheckBox(CheckBox):
@@ -261,9 +283,13 @@ class ProgressPanel(QWidget):
 
 
 class ActionBar(QWidget):
-    """操作栏：中断导出 | 开始导出 | 打开输出目录 | 进度四段。
+    """操作栏：中断 | 开始导出 | 检查全量 | 打开输出目录 | 进度四段。
 
-    「中断导出」放在「开始导出」左侧、默认禁用，只在导出中可点（见 set_running）。
+    「中断」放在最左、默认禁用，导出或检查进行中才可点（见 set_running /
+    set_checking）；文案随当前模式在「中断导出 / 中断检查」之间切换。
+    「检查全量」是独立入口：它读现有镜像包、只写包里的 log/ 报告，不产出导出数据，
+    因此与「开始导出」并列而不是塞进导出流程。
+
     样式用 setCustomStyleSheet 套深浅两套 QSS：一次性 setStyleSheet 会在主题切换时
     被样式管理器覆盖，按钮会退回 Fluent 默认的实心样式，与主按钮分不出层次。
     """
@@ -275,7 +301,7 @@ class ActionBar(QWidget):
         self.hBoxLayout.setSpacing(GAP)
 
         self.stop_btn = PushButton("中断导出", self)
-        self.stop_btn.setEnabled(False)  # 仅导出中可点
+        self.stop_btn.setEnabled(False)  # 仅导出/检查中可点
         self.stop_btn.setToolTip("中止本次导出并回到待机（不会从断点继续，下次重新导出）")
         setCustomStyleSheet(
             self.stop_btn,
@@ -284,13 +310,19 @@ class ActionBar(QWidget):
         )
 
         self.run_btn = PrimaryPushButton("开始导出", self)
+        self.check_btn = PushButton("检查全量", self)
+        self.check_btn.setToolTip(
+            "检查当前输出目录里的镜像是否完整：缺口、历史断链、未抓到的详情与图片。\n"
+            "只读判定，不会补拉；报告写到包里 log/full-check.md"
+        )
         self.open_btn = PushButton("打开输出目录", self)
         self.open_btn.setEnabled(False)
         self.progress = ProgressPanel(self)
 
-        # 顺序即视觉顺序：中断在最左，主操作其次
+        # 顺序即视觉顺序：中断在最左，两个主操作其次，最后是打开目录
         self.hBoxLayout.addWidget(self.stop_btn)
         self.hBoxLayout.addWidget(self.run_btn)
+        self.hBoxLayout.addWidget(self.check_btn)
         self.hBoxLayout.addWidget(self.open_btn)
         self.hBoxLayout.addWidget(self.progress, 1)
 
@@ -300,23 +332,41 @@ class ActionBar(QWidget):
         以前 run_btn 的文案与禁用散在 window.py 的 _start / _poll 三个分支里，加了
         中断按钮后状态组合变多，再散着写必然分叉。started=False 时中断按钮保持禁用：
         导出线程还没跑起来就点中断会被 export() 入口的 reset_cancel() 清掉。
+
+        「检查全量」在导出期间必须禁用：两者都抢 `self.q` 与进度条，并发跑会互相
+        覆盖状态（检查线程的终止信号会去恢复导出中的控件）。
         """
         self.run_btn.setEnabled(not running)
         self.run_btn.setText("导出中…" if running else "开始导出")
+        self.check_btn.setEnabled(not running)
         # 中断按钮要等第一行进度到达才启用（见 set_interrupting 的注释），
         # 这里只在收尾时统一禁用
         self.stop_btn.setEnabled(False)
         self.stop_btn.setText("中断导出")
 
+    def set_checking(self, running: bool) -> None:
+        """检查模式的按钮状态（与导出**互斥**，不共用同一组如文案）。
+
+        与 set_running 分开写而不是加参数：两者的「哪些控件该禁用」不同
+        （检查不动参数控件、导出要锁参数），塞进一个函数迟早漏一个分支。
+        """
+        self.check_btn.setEnabled(not running)
+        self.check_btn.setText("检查中…" if running else "检查全量")
+        self.run_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setText("中断检查")
+
     def set_interrupt_ready(self) -> None:
-        """导出真的跑起来了：允许中途打断。
+        """导出/检查真的跑起来了：允许中途打断。
 
         为什么不在 set_running(True) 里直接启用：export() 入口会调 reset_cancel()
         清掉过期请求，若在「线程已启动、reset 还没执行」这一瞬间点了中断，请求会被
         静默清掉、按钮却已经显示「可点」。等到第一条进度（或日志）到达再启用，
         既避开这个竞态，也天然排除了「还没开始就点」。
+
+        检查模式同样走这条：fullcheck.run() 入口也调 reset_cancel()。
         """
-        if self.run_btn.text() == "导出中…":
+        if self.run_btn.text() == "导出中…" or self.check_btn.text() == "检查中…":
             self.stop_btn.setEnabled(True)
 
     def set_interrupting(self) -> None:
@@ -445,6 +495,424 @@ class LogPanel(QWidget):
                 continue  # 整行已被裁掉
             kept.append((max(start - cut_pos, 0), end - cut_pos, level))
         self._spans = kept
+
+
+class WrappedInfoBar(InfoBar):
+    """检查结果提示条：自绘卡片，位置/动画/关闭信号沿用 `InfoBar`。
+
+    为什么要自己画：原版排版是「标题与正文并排（textLayout 给两者都设
+    stretch=1）」，标题占掉左边一大块后正文只剩一百多像素，`漏了：Issue 评论。`
+    会被硬折成两行；按钮又是贴顶端对齐的。折行算法本身也靠 `宽/10` 猜字符数，
+    中英混排必然低估（这就是最初溢出的来源）。
+
+    设计稿见 `.dsh-scratch/20261202-infobar-redesign/`，要点：
+    - 中性底 + 左侧 3.5px 语义色条（方案 B），不再整块染色；
+    - 标题独占一行，正文缩进对齐标题左沿，行距放宽；
+    - 左侧图标与右侧「打开报告」**整卡纵向居中**；
+    - 右上角独立关闭 ×（热区 22px，比原版 36×36 的小按钮轻）；
+    - 卡片宽度跟着内容走，不撑满整行。
+
+    继承 `InfoBar` 是为了白拿它的三样东西：`InfoBarManager` 的顶部定位与堆叠、
+    滑入/淡出动画、`closedSignal` → manager.remove 的清理。**内部布局全部重排**，
+    原来的 `titleLabel` / `contentLabel` / `iconWidget` / `closeButton` 不再使用。
+    """
+
+    _SIDE = 76          # 卡片左右留白（浮在父容器里，别贴边）
+
+    def __init__(self, icon, title, content, orient=Qt.Orientation.Horizontal,
+                 isClosable=True, duration=1000,
+                 position=InfoBarPosition.TOP_RIGHT, parent=None):
+        # 语义级别在交给父类之前就记下来：父类构造里会调一次 paintEvent 之外的
+        # 东西（QSS / 布局），颜色得先准备好
+        self._level = _icon_level(icon)
+        self._raw_title = title or ""
+        self._raw_body = content or ""
+        super().__init__(icon, title, content, orient,
+                         isClosable, duration, position, parent)
+
+        # 原版那套控件全部收掉：本类自绘，不再用它们排版
+        for w in (self.iconWidget, self.titleLabel, self.contentLabel,
+                  self.closeButton):
+            w.hide()
+            w.setParent(None)
+        self.textLayout.setContentsMargins(0, 0, 0, 0)
+        self.textLayout.setSpacing(0)
+        self.hBoxLayout.setContentsMargins(0, 0, 0, 0)
+        self.hBoxLayout.setSpacing(0)
+        self.widgetLayout.setContentsMargins(0, 0, 0, 0)
+        self.widgetLayout.setSpacing(0)
+
+        self._close_btn = NoticeCloseButton(self)
+        self._close_btn.clicked.connect(self.close)
+        self._close_btn.setVisible(bool(isClosable))
+
+        self._action_buttons = []
+        self._hover_close = False
+        self._close_btn.installEventFilter(self)
+        self.setMouseTracking(True)
+        self._apply_shape()
+
+    # ---------------------------------------------------------------- 测宽
+
+    def _text_fonts(self):
+        t = QFont(self.font())
+        t.setPixelSize(NOTICE_TITLE_FONT_PX)
+        t.setWeight(QFont.Weight.DemiBold)
+        b = QFont(self.font())
+        b.setPixelSize(NOTICE_BODY_FONT_PX)
+        return t, b
+
+    def _buttons_width(self) -> int:
+        if not self._action_buttons:
+            return 0
+        total = sum(btn.sizeHint().width() for btn in self._action_buttons)
+        total += 10 * (len(self._action_buttons) - 1)
+        return total + NOTICE_TEXT_BTN_GAP
+
+    def _chrome_width(self) -> int:
+        close_w = (NOTICE_CLOSE + NOTICE_CLOSE_MARGIN) if self.isClosable else 0
+        return (NOTICE_BAR_W + NOTICE_PAD_L + NOTICE_ICON + NOTICE_ICON_GAP
+                + NOTICE_PAD_R + close_w + self._buttons_width())
+
+    def _body_lines(self, avail: int) -> list:
+        """按可用宽度把正文折行（逐段独立，保留原本的换行）。"""
+        _, f_body = self._text_fonts()
+        fm = QFontMetrics(f_body)
+        if avail <= 0:
+            return [self._raw_body]
+        out = []
+        for paragraph in self._raw_body.split("\n"):
+            if not paragraph:
+                out.append("")
+                continue
+            out.extend(_wrap_paragraph(paragraph, avail, fm))
+        return out or [""]
+
+    def _measure(self) -> tuple:
+        """算卡片应有的宽高（初始与拖动都走这一条，不各自算一遍）。
+
+        **尺寸必须显式算并 setFixedSize**：`QLabel(wordWrap)` 的 sizeHint 是
+        「不折行的一整行」，让布局自己算会得到上千像素的宽度；而 `resize()`
+        又会被随后的布局重算按 sizeHint 顶回去（实测同一父宽下初始 784、重算 696）。
+        """
+        f_title, f_body = self._text_fonts()
+        fm_t, fm_b = QFontMetrics(f_title), QFontMetrics(f_body)
+        parent = self.parent()
+        limit = parent.width() if parent is not None else 900
+        chrome = self._chrome_width()
+
+        title_natural = fm_t.horizontalAdvance(self._raw_title)
+        body_natural = 0
+        for line in self._raw_body.split("\n"):
+            body_natural = max(body_natural, fm_b.horizontalAdvance(line))
+
+        # 内容自然宽；够窄就按内容，太宽就把正文折到父容器里放得下
+        natural = chrome + max(title_natural, body_natural)
+        card_w = min(natural, max(320, limit - self._SIDE))
+
+        avail = card_w - chrome
+        lines = self._body_lines(avail)
+        body_h = len(lines) * fm_b.height() + (len(lines) - 1) * NOTICE_BODY_GAP
+        title_h = fm_t.height() if self._raw_title else 0
+        text_h = title_h + (NOTICE_TITLE_GAP if self._raw_title and lines else 0) + body_h
+
+        card_h = max(NOTICE_PAD_T + text_h + NOTICE_PAD_B,
+                     NOTICE_PAD_T + NOTICE_BTN_H + NOTICE_PAD_B,
+                     62)
+        # Qt 的 setFixedSize 只接受 int：NOTICE_BAR_W 是 3.5，参与运算后会得到
+        # float，必须显式取整（否则 TypeError）
+        return (int(round(card_w)), int(round(card_h)), lines,
+                fm_t, fm_b, f_title, f_body)
+
+    def _apply_shape(self) -> None:
+        w, h, lines, fm_t, fm_b, f_t, f_b = self._measure()
+        self._lines = lines
+        self._fm_title = fm_t
+        self._fm_body = fm_b
+        self._font_title = f_t
+        self._font_body = f_b
+        self.setFixedSize(w, h)
+        self._layout_children()
+
+    def _layout_children(self) -> None:
+        """把关闭 × 与操作按钮摆到自绘坐标上（半宽/半高都是算出来的）。"""
+        w, h = self.width(), self.height()
+        if self.isClosable:
+            # × 贴右上角：距右 = 内边距，距顶 = NOTICE_CLOSE_MARGIN
+            self._close_btn.move(
+                w - NOTICE_PAD_R - NOTICE_CLOSE,
+                NOTICE_CLOSE_MARGIN,
+            )
+            self._close_btn.resize(NOTICE_CLOSE, NOTICE_CLOSE)
+
+        # 操作按钮从右往左排，**让出 × 占的那一列**（否则按钮会压在 × 上）
+        x = w - NOTICE_PAD_R
+        if self.isClosable:
+            x -= NOTICE_CLOSE + NOTICE_CLOSE_MARGIN
+        for btn in reversed(self._action_buttons):
+            bw, bh = btn.sizeHint().width(), NOTICE_BTN_H
+            x -= bw
+            btn.move(x, (h - bh) // 2)
+            btn.resize(bw, bh)
+            x -= 10
+
+    # ---------------------------------------------------------------- 绘制
+
+    def paintEvent(self, e):
+        """整张卡片自绘：中性底 + 左色条 + 图标/标题/正文 + 关闭 ×。"""
+        from PyQt6.QtWidgets import QStyleOption, QStyle
+
+        opt = QStyleOption()
+        opt.initFrom(self)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        # 先让 QFrame 画自己的底（透明），避免父类样式残留
+        self.style().drawPrimitive(QStyle.PrimitiveElement.PE_Widget, opt, p, self)
+
+        dark = isDarkTheme()
+        c = notice_colors(dark)
+        accent = log_color(self._level, dark) or QColor(c["body"])
+        w, h = self.width(), self.height()
+
+        # 卡片 + 边框
+        rect = QRectF(0.5, 0.5, w - 1, h - 1)
+        p.setPen(QPen(QColor(c["border"]), 1.0))
+        p.setBrush(QBrush(QColor(c["card"])))
+        p.drawRoundedRect(rect, NOTICE_RADIUS, NOTICE_RADIUS)
+
+        # 左侧语义色条（裁在圆角内，避免方角毛刺）
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, NOTICE_RADIUS, NOTICE_RADIUS)
+        p.setClipPath(clip)
+        p.fillRect(QRectF(0.5, 0.5, NOTICE_BAR_W, h - 1), accent)
+        p.restore()
+
+        # 图标：整卡纵向居中
+        icon_cx = NOTICE_BAR_W + NOTICE_PAD_L + NOTICE_ICON / 2
+        icon_cy = h / 2
+        _draw_notice_icon(p, icon_cx, icon_cy, NOTICE_ICON, self._level, accent,
+                          QColor(c["card"]))
+
+        # 文字块整体纵向居中
+        text_left = NOTICE_BAR_W + NOTICE_PAD_L + NOTICE_ICON + NOTICE_ICON_GAP
+        title_h = self._fm_title.height() if self._raw_title else 0
+        body_h = (len(self._lines) * self._fm_body.height()
+                  + (len(self._lines) - 1) * NOTICE_BODY_GAP)
+        gap = NOTICE_TITLE_GAP if self._raw_title else 0
+        text_h = title_h + gap + body_h
+        ty = (h - text_h) / 2
+
+        if self._raw_title:
+            p.setFont(self._font_title)
+            p.setPen(QPen(QColor(c["title"])))
+            p.drawText(QPointF(text_left, ty + self._fm_title.ascent()),
+                       self._raw_title)
+
+        p.setFont(self._font_body)
+        p.setPen(QPen(QColor(c["body"])))
+        by = ty + title_h + gap
+        for i, line in enumerate(self._lines):
+            p.drawText(QPointF(text_left,
+                               by + self._fm_body.ascent()
+                               + i * (self._fm_body.height() + NOTICE_BODY_GAP)),
+                       line)
+
+        # 关闭 ×
+        if self.isClosable:
+            g = self._close_btn.geometry()
+            cx, cy = g.center().x(), g.center().y()
+            if self._hover_close:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(c["close_hover"])))
+                p.drawRoundedRect(QRectF(g), 4, 4)
+            _draw_close_glyph(p, cx, cy, 9, QColor(c["close"]))
+
+        p.end()
+
+    def eventFilter(self, obj, e):
+        """关闭 × 的悬停态自己管；父容器 Resize 走与初始相同的测量路径。"""
+        from PyQt6.QtCore import QEvent
+
+        if obj is getattr(self, "_close_btn", None):
+            if e.type() == QEvent.Type.Enter:
+                self._hover_close = True
+                self.update()
+            elif e.type() == QEvent.Type.Leave:
+                self._hover_close = False
+                self.update()
+            return False
+        if e.type() in (QEvent.Type.Resize, QEvent.Type.WindowStateChange):
+            try:
+                self.margin = self.margin          # 保持属性访问，便于调试
+            except Exception:
+                pass
+        return super().eventFilter(obj, e)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._layout_children()
+
+    # ---------------------------------------------------------------- 对外
+
+    def addWidget(self, widget, stretch=0):
+        """加操作按钮。**不用**父类实现：它往已废弃的 widgetLayout 里塞控件。
+
+        改成自己托管，并在测宽后重排 —— 否则按钮加进来时卡片宽度还是旧的，
+        按钮会压在文字上（这正是上一版「初始与拖动后不一致」的同类问题）。
+        """
+        widget.setParent(self)
+        widget.show()
+        self._action_buttons.append(widget)
+        # 排到事件循环之后：此刻按钮还没 sizeHint（宽 0）
+        QTimer.singleShot(0, self._apply_shape)
+
+    @classmethod
+    def new(cls, icon, title, content, orient=Qt.Orientation.Horizontal,
+            isClosable=True, duration=1000,
+            position=InfoBarPosition.TOP_RIGHT, parent=None):
+        """必须覆盖 `new()`：原版这里写死 `InfoBar(...)` 而不是 `cls(...)`。"""
+        bar = cls(icon, title, content, orient,
+                  isClosable, duration, position, parent)
+        bar.show()
+        return bar
+
+
+class NoticeCloseButton(QWidget):
+    """提示条右上角的关闭热区（只负责点击与手型光标，图形在父类里画）。"""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("关闭")
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
+
+
+def _icon_level(icon) -> str:
+    """从 InfoBarIcon 反查语义级别（决定色条与图标形状）。"""
+    name = getattr(icon, "name", "")
+    return {
+        "WARNING": "warn",
+        "SUCCESS": "success",
+        "ERROR": "error",
+        "INFORMATION": "info",
+    }.get(name, "info")
+
+
+def _draw_notice_icon(p, cx, cy, size, level, color, bg) -> None:
+    """按语义画图标：警告=三角感叹号，成功=圆圈对勾，其余=圆圈 i。"""
+    if level == "success":
+        pen = QPen(QColor(color))
+        pen.setWidthF(1.9)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        r = size / 2
+        p.drawEllipse(QPointF(cx, cy), r - 0.5, r - 0.5)
+        path = QPainterPath()
+        path.moveTo(cx - r * 0.38, cy + r * 0.02)
+        path.lineTo(cx - r * 0.08, cy + r * 0.32)
+        path.lineTo(cx + r * 0.40, cy - r * 0.30)
+        p.drawPath(path)
+        return
+
+    if level == "error":
+        pen = QPen(QColor(color))
+        pen.setWidthF(1.9)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        r = size / 2
+        p.drawEllipse(QPointF(cx, cy), r - 0.5, r - 0.5)
+        p.drawLine(QPointF(cx, cy - r * 0.42), QPointF(cx, cy + r * 0.10))
+        p.drawPoint(QPointF(cx, cy + r * 0.45))
+        return
+
+    if level == "info":
+        pen = QPen(QColor(color))
+        pen.setWidthF(1.9)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        r = size / 2
+        p.drawEllipse(QPointF(cx, cy), r - 0.5, r - 0.5)
+        p.drawLine(QPointF(cx, cy - r * 0.44), QPointF(cx, cy - r * 0.10))
+        p.drawLine(QPointF(cx, cy + r * 0.10), QPointF(cx, cy + r * 0.45))
+        return
+
+    # warn：圆角三角形 + 感叹号
+    w = size * 1.06
+    path = QPainterPath()
+    path.moveTo(cx, cy - size / 2 - 0.5)
+    path.lineTo(cx + w / 2, cy + size / 2 - 0.5)
+    path.lineTo(cx - w / 2, cy + size / 2 - 0.5)
+    path.closeSubpath()
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.8)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(QBrush(QColor(color)))
+    p.drawPath(path)
+
+    f = QFont(p.font())
+    f.setPixelSize(max(9, int(size * 0.62)))
+    f.setWeight(QFont.Weight.Bold)
+    p.setFont(f)
+    p.setPen(QPen(bg))
+    p.drawText(QRectF(cx - w / 2, cy - size / 2 - 1, w, size + 2),
+               Qt.AlignmentFlag.AlignCenter, "!")
+
+
+def _draw_close_glyph(p, cx, cy, size, color) -> None:
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.5)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    h = size / 2
+    p.drawLine(QPointF(cx - h, cy - h), QPointF(cx + h, cy + h))
+    p.drawLine(QPointF(cx + h, cy - h), QPointF(cx - h, cy + h))
+
+
+def _wrap_to_width(text: str, width: int, fm, keep_breaks: str = "") -> str:
+    """按**真实像素宽度**把文本折成多行（保留原有的换行符）。
+
+    用 `QFontMetrics.boundingRect` 逐段试排：这是 Qt 自己的排版结果，
+    中英文混排、数字、全角括号都按实际字宽算，比「按字符数估算」准。
+    纯数字/字母的长串（如 sha、参数名）也能在需要处断开。
+    """
+    if not text:
+        return ""
+    out = []
+    for paragraph in text.split("\n"):
+        if not paragraph:
+            out.append("")
+            continue
+        out.extend(_wrap_paragraph(paragraph, width, fm))
+    return "\n".join(out)
+
+
+def _wrap_paragraph(text: str, width: int, fm) -> list:
+    """把一段（无换行符）折成多行；按字符贪心，行首不留空格。"""
+    lines = []
+    current = ""
+    for ch in text:
+        candidate = current + ch
+        if fm.horizontalAdvance(candidate) <= width or not current:
+            current = candidate
+        else:
+            lines.append(current.rstrip())
+            current = ch if ch != " " else ""
+    if current:
+        lines.append(current.rstrip())
+    return lines or [""]
 
 
 class TextInputDialog(MessageBoxBase):

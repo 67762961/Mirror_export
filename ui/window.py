@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import json
 import queue
 import sys
 import threading
@@ -55,7 +56,7 @@ from . import theme_manager
 from .icons import app_icon
 from .panels import ExportPage
 from .theme import DESIGN_SIZE, WINDOW_MIN_WIDTH
-from .widgets import TextInputDialog
+from .widgets import TextInputDialog, WrappedInfoBar
 
 ROOT = app_root()
 EXE_DIR = exe_dir()
@@ -64,6 +65,11 @@ try:
     import export as export_mod
 except Exception:
     export_mod = None
+
+try:
+    import fullcheck as fullcheck_mod
+except Exception:
+    fullcheck_mod = None
 
 
 class MainWindow(FluentWindowBase):
@@ -81,6 +87,12 @@ class MainWindow(FluentWindowBase):
         self._loading_profile: bool = False
         self.q: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
+        # 检查是**独立线程**：它复用同一个队列与进度条，但有自己的终止信号与日志快照
+        self.check_worker: threading.Thread | None = None
+        self._check_log: list[str] = []
+        self._last_check: dict | None = None
+        # 本轮是否在检查中：失败摘要只取本轮日志（与导出的 _run_log 同口径）
+        self._checking = False
         # 本轮导出期间产生的人类可读日志（不含 __PROGRESS__ 机器行），
         # 用于失败时挑一句摘要放到状态栏，不必让用户翻整段 traceback
         self._run_log: list[str] = []
@@ -212,6 +224,7 @@ class MainWindow(FluentWindowBase):
         page.show_token_check.stateChanged.connect(self._toggle_token_visibility)
         page.theme_btn.clicked.connect(self._toggle_theme)
         page.run_btn.clicked.connect(self._start)
+        page.check_btn.clicked.connect(self._check_full)
         page.stop_btn.clicked.connect(self._stop)
         page.open_btn.clicked.connect(self._open_out)
         # 日志右键菜单：面板只抛信号，动作在这里接线（面板不碰文件系统，便于单测）
@@ -564,6 +577,19 @@ class MainWindow(FluentWindowBase):
         if out and Path(out).exists():
             os.startfile(out)  # type: ignore[attr-defined]
 
+    def _open_check_report(self) -> None:
+        """打开检查报告（优先 md，其次打开所在目录）。
+
+        报告可能不存在（用户先撤了文件、或检查在中途被中断）：这时退回到
+        「打开输出目录」，不给一个点了没反应的按钮。
+        """
+        report = self._last_check or {}
+        md = (report.get("report_paths") or {}).get("md")
+        if md and Path(md).is_file():
+            os.startfile(md)  # type: ignore[attr-defined]
+            return
+        self._open_out()
+
     # ---------- 日志 / 进度 ----------
     def _append_log(self, s: str) -> None:
         self.page.log.append_line(s)
@@ -593,6 +619,28 @@ class MainWindow(FluentWindowBase):
                     self.page.status_label.setText("导出完成")
                     QApplication.beep()
                     self._notify_success()
+                elif line == "__CHECK_DONE__":
+                    self.page.progress.set_done()
+                    self._end_check()
+                    self.page.open_btn.setEnabled(True)
+                    self.page.action.run_btn.setEnabled(True)
+                    self._notify_check_done()
+                elif line == "__CHECK_STOPPED__":
+                    # 检查中断：与导出中断同口径 —— 不报错、不算失败摘要
+                    self.page.progress.set_stopped()
+                    self._end_check()
+                    self.page.open_btn.setEnabled(True)
+                    self.page.status_label.setText("已中断检查 · 已写入的内容不会回滚，重跑会覆盖报告")
+                    self._notify_stopped()
+                elif line == "__CHECK_FAIL__":
+                    self._end_check()
+                    self.page.open_btn.setEnabled(True)
+                    self.page.progress.set_failed()
+                    reason = summarize_failure(self._check_log or self._run_log)
+                    self.page.status_label.setText(f"检查失败：{reason}")
+                    self._notify_failure(reason)
+                elif line.startswith("__CHECK_REPORT__"):
+                    self._on_check_report(line[len("__CHECK_REPORT__"):])
                 elif line == "__STOPPED__":
                     # 用户中断：与失败**分开**处理——不弹错误条、不算失败摘要、
                     # 也不写组合快照（参数在导出期间本就锁定，来源是启动时的快照）。
@@ -619,6 +667,9 @@ class MainWindow(FluentWindowBase):
                     self._apply_progress(line[len("__PROGRESS__"):])
                 else:
                     self._append_log(line)
+                    # 只在本轮检查进行中收集：失败摘要只能取**本轮**日志
+                    if self._checking:
+                        self._check_log.append(line)
         except queue.Empty:
             pass
 
@@ -764,6 +815,121 @@ class MainWindow(FluentWindowBase):
         for widget in self.param_widgets:
             widget.setEnabled(enabled)
 
+    # ---------- 全量检查 ----------
+    def _check_busy(self) -> bool:
+        """导出或检查是否有任一线程在跑。"""
+        export_busy = self.worker is not None and self.worker.is_alive()
+        check_busy = self.check_worker is not None and self.check_worker.is_alive()
+        return export_busy or check_busy
+
+    def _check_full(self) -> None:
+        """「检查全量」：读现有镜像包，判断完整性，写 log/ 报告。
+
+        与导出的关系：
+        - **互斥**：两者抢同一个 `self.q` 与进度条，并发跑会互相覆盖状态
+          （检查线程的终止信号会去恢复导出中的控件）；
+        - **不锁参数控件**：检查只读 `--out` 这一个字段，改别的字段不影响它；
+          但仍然锁住「开始导出」，否则用户能在检查中发起一次导出；
+        - 终止信号独立（`__CHECK_*`），绝不与导出的 `__DONE__` 混用。
+        """
+        if fullcheck_mod is None:
+            self._warn("错误", "未找到 fullcheck 模块，exe 打包可能不完整")
+            return
+        if export_mod is None:
+            self._warn("错误", "未找到 export 模块，exe 打包可能不完整")
+            return
+        if self._check_busy():
+            self._warn("正在忙", "已有导出或检查在进行，等它结束再试")
+            return
+
+        page = self.page
+        out = page.out_edit.text().strip()
+        if not out:
+            self._warn("参数不完整", "请先填写输出目录（指向要检查的镜像包）")
+            return
+        if not Path(out).expanduser().is_dir():
+            self._warn("参数不完整", f"输出目录不存在：{out}\n检查只能针对已经导出的镜像包")
+            return
+        token = self._resolve_token(self._token_field_text())
+        # Token 可以没有：检查支持离线模式（只查包自身空洞），联网段会自动降级成 unknown
+        offline = not bool(token)
+
+        class NS:
+            pass
+
+        a = NS()
+        a.out = out
+        a.token = token
+        a.check_offline = offline
+        a.repo = page.repo_edit.text().strip().strip("/")
+
+        self.page.action.set_checking(True)
+        self.page.open_btn.setEnabled(False)
+        self.page.progress.set_starting()
+        self.page.status_label.setText("正在检查镜像完整性…")
+        self._check_log = []
+        self._checking = True
+        self._append_log("-" * 48)
+        self._append_log(f"开始检查 {out}" + ("（未填 Token，离线模式）" if offline else ""))
+
+        def run():
+            old_out, old_err = sys.stdout, sys.stderr
+            sys.stdout = sys.stderr = LogWriter(self.q)
+            # 与导出线程同口径：必须兜住 BaseException（run() 里 sys.exit() 抛 SystemExit）
+            finished = False
+            try:
+                report = fullcheck_mod.run(a)
+                self.q.put("__CHECK_REPORT__" + json.dumps(report, ensure_ascii=False))
+                self.q.put("__CHECK_DONE__")
+                finished = True
+            except export_mod.ExportCancelled:
+                # 顺序与导出线程一致：ExportCancelled 继承 BaseException，
+                # 这一支必须排在 BaseException 之前，否则中断会走成「检查失败」
+                self.q.put("[中断] 已按请求中止检查")
+                self.q.put("__CHECK_STOPPED__")
+                finished = True
+            except BaseException as e:  # noqa: BLE001 - 必须兜住 SystemExit
+                if isinstance(e, SystemExit):
+                    self.q.put(f"[错误] 检查中止（exit code {e.code}），详见上方日志")
+                else:
+                    self.q.put(f"[错误] {e}")
+                    self.q.put(traceback.format_exc())
+                self.q.put("__CHECK_FAIL__")
+                finished = True
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+                if not finished:
+                    try:
+                        self.q.put("__CHECK_FAIL__")
+                    except Exception:
+                        pass
+
+        self.check_worker = threading.Thread(target=run, daemon=True)
+        self.check_worker.start()
+
+    def _end_check(self) -> None:
+        """检查收尾：清掉本轮标记并恢复控件（三选一终止分支都要走这里）。"""
+        self._checking = False
+        self.page.action.set_checking(False)
+
+    def _on_check_report(self, payload: str) -> None:
+        """接收检查报告（线程只入队，界面状态在这里改）。"""
+        try:
+            self._last_check = json.loads(payload)
+        except Exception:
+            self._last_check = None
+
+    def _stop_check(self) -> None:
+        """中断检查：与导出共用同一个协作式取消位。"""
+        if export_mod is None or not hasattr(export_mod, "request_cancel"):
+            return
+        if self.check_worker is None or not self.check_worker.is_alive():
+            return
+        export_mod.request_cancel()
+        self.page.action.set_interrupting()
+        self.page.status_label.setText("正在中断检查…")
+        self._append_log("已请求中断检查，正在放弃当前步骤…")
+
     def _start(self) -> None:
         if export_mod is None:
             self._warn("错误", "未找到 export 模块，exe 打包可能不完整")
@@ -851,12 +1017,18 @@ class MainWindow(FluentWindowBase):
         self.worker.start()
 
     def _stop(self) -> None:
-        """「中断导出」：请求协作式中断，导出线程在下一个检查点退出。
+        """「中断」：请求协作式中断，导出/检查线程在下一个检查点退出。
 
         **不做强杀**：export.py 只在检查点退出。在途的网络请求会被直接放弃
         （见 export._io_call），所以点下去通常 0.2 秒内就回待机，不需要等请求跑完。
+
+        导出与检查共用同一个取消位（`export.request_cancel()`），这里按「谁在跑」
+        分派到各自的收尾提示上。
         """
         if export_mod is None or not hasattr(export_mod, "request_cancel"):
+            return
+        if self.check_worker is not None and self.check_worker.is_alive():
+            self._stop_check()
             return
         if self.worker is None or not self.worker.is_alive():
             return
@@ -864,6 +1036,48 @@ class MainWindow(FluentWindowBase):
         self.page.action.set_interrupting()
         self.page.status_label.setText("正在中断…")
         self._append_log("已请求中断，正在放弃当前步骤…")
+
+    def _notify_check_done(self) -> None:
+        """检查完成提示条：**浮动 InfoBar**（位置与形式同导出的完成/失败提示）。
+
+        文案不在界面里另拼一份：`fullcheck.brief()` 是唯一来源（写进报告存档的
+        也是它），界面只按 `level` 选颜色。
+
+        用 `WrappedInfoBar` 而不是原版 `InfoBar`：原版的换行按「字符数」估算，
+        混合中英文时必定低估，会折成一条比窗口还宽的长行（窄窗口尤其明显）。
+        子类只覆盖折行算法，位置 / 外观 / 动画 / 按钮全沿用原版。
+
+        颜色语义（别混，否则用户会把「不知道」当成「有问题」）：
+        - warn（有漏）→ 黄，两句话：漏了什么 / 建议把什么设到多少；
+        - info（判不了）→ 蓝；
+        - success（没漏）→ 绿，一句话。
+        """
+        report = self._last_check or {}
+        # 报告是线程经队列送来的；极端情况下（被中断）可能没有 brief，兜一句
+        brief = report.get("brief") or {}
+        lines = brief.get("lines") or ["检查已结束，详见报告。"]
+        level = brief.get("level") or "info"
+        text = "\n".join(lines)
+
+        if level == "warn":
+            bar = WrappedInfoBar.warning(
+                "检查完成 · 镜像不完整", text, parent=self,
+                position=InfoBarPosition.TOP, duration=-1, isClosable=True)
+        elif level == "success":
+            bar = WrappedInfoBar.success(
+                "检查完成 · 镜像完整", text, parent=self,
+                position=InfoBarPosition.TOP, duration=6000, isClosable=True)
+        else:
+            bar = WrappedInfoBar.info(
+                "检查完成 · 部分无法判断", text, parent=self,
+                position=InfoBarPosition.TOP, duration=8000, isClosable=True)
+
+        # 状态栏只放第一句（第二句在提示条与日志里，状态栏放两行会被挤掉）
+        self.page.status_label.setText(f"检查完成 · {lines[0]}")
+
+        open_btn = PushButton("打开报告", bar)
+        open_btn.clicked.connect(self._open_check_report)
+        bar.addWidget(open_btn)
 
     # ---------- 对话框 ----------
     def _ask_text(self, title: str, label: str, text: str = "", placeholder: str = "") -> str | None:

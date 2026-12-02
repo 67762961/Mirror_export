@@ -74,6 +74,57 @@ LOG_COLORS = {
 # 品牌色（用于 Fluent 的强调色）
 BRAND_COLOR = "#0969da"
 
+# ---- 检查结果提示条（WrappedInfoBar）----
+# 设计稿见 .dsh-scratch/20261202-infobar-redesign/。这里只放「没有现成令牌可复用」的：
+# 语义色仍取 LOG_COLORS（与日志同一条口径，不另配一套）。
+NOTICE_RADIUS = 8
+NOTICE_BAR_W = 3.5              # 左侧强调条宽度
+NOTICE_PAD_L = 16
+NOTICE_PAD_R = 14
+NOTICE_PAD_T = 13
+NOTICE_PAD_B = 13
+NOTICE_ICON = 18
+NOTICE_ICON_GAP = 12            # 图标 → 文字
+NOTICE_TITLE_GAP = 6            # 标题 → 正文
+NOTICE_BODY_GAP = 4             # 正文行间额外间距（别让字挤在一起）
+NOTICE_BTN_W = 86
+NOTICE_BTN_H = 32
+NOTICE_CLOSE = 22               # 关闭 × 的热区
+NOTICE_CLOSE_MARGIN = 8         # × 距上边
+NOTICE_TEXT_BTN_GAP = 16        # 正文右边界 → 按钮左边
+
+# 提示条配色：语义色走 LOG_COLORS，其余是中性面（方案 B 不整块染色）
+NOTICE_COLORS = {
+    "light": {
+        "card": "#ffffff",
+        "border": "#e5e5e5",
+        "title": "#1f2328",
+        "body": "#57606a",
+        "close": "#8c959f",
+        "close_hover": "#efefef",
+        "btn_bg": "#ffffff",
+        "btn_border": "#d0d7de",
+        "btn_text": "#1f2328",
+    },
+    "dark": {
+        "card": "#2a2a2a",
+        "border": "#3d3d3d",
+        "title": "#ededed",
+        "body": "#b4b4b4",
+        "close": "#7d7d7d",
+        "close_hover": "#4a4a4a",
+        "btn_bg": "#363636",
+        "btn_border": "#4a4a4a",
+        "btn_text": "#eaeaea",
+    },
+}
+
+
+def notice_colors(dark: bool) -> dict:
+    """提示条的中性配色（语义色请另外用 `log_color`）。"""
+    return NOTICE_COLORS["dark" if dark else "light"]
+
+
 # 键盘焦点环（light, dark）。qfluentwidgets 的 CheckBox 不画焦点态，需要自己补一圈虚线框；
 # 按钮/输入框自带焦点样式，不套用这个。
 FOCUS_RING_COLOR = ("#0969da", "#539bf5")

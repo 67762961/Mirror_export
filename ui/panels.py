@@ -105,6 +105,7 @@ class ExportPage(QWidget):
         # 底部：操作栏（按钮 + 进度四段）/ 日志 / 状态栏
         self.action = ActionBar(self)
         self.run_btn = self.action.run_btn
+        self.check_btn = self.action.check_btn
         self.stop_btn = self.action.stop_btn
         self.open_btn = self.action.open_btn
         self.progress = self.action.progress
@@ -149,6 +150,7 @@ class ExportPage(QWidget):
             self.hub_check,
             self.stop_btn,
             self.run_btn,
+            self.check_btn,
             self.open_btn,
             self.log.text,
         ]
