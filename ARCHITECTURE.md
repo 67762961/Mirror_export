@@ -48,10 +48,11 @@ Mirror_export/
 ├── ARCHITECTURE.md                架构与数据流说明
 ├── README.md                      使用说明
 ├── export.py                      导出核心（CLI + 库）
+├── fullcheck.py                   全量检查（读现有包判定完整性，写 log/ 报告）
 ├── app_gui.py                      GUI 启动器（依赖自检 + QApplication）
 ├── gui_core.py                     与界面无关的公共逻辑（组合缓存 / 进度解析 / 日志队列）
 ├── ui/                             Fluent 界面层（PyQt6 + PyQt6-Fluent-Widgets）
-│   ├── window.py                   主窗口与控制器（组合 / Token / 导出线程 / 进度 / 锁定）
+│   ├── window.py                   主窗口与控制器（组合 / Token / 导出与检查线程 / 进度 / 锁定）
 │   ├── panels.py                   导出页布局（表单卡片直排 + 底部操作栏与日志，无滚动区）
 │   ├── widgets.py                  表单行 / 进度四段 / 操作栏 / 日志区 / 输入对话框
 │   ├── theme.py                    设计令牌（间距、定宽、日志字体）
@@ -69,7 +70,10 @@ Mirror_export/
 ├── tests/                         单元测试（标准库 unittest，无需第三方依赖）
 │   ├── test_hub_root.py           清单读写、去重、原子替换、不覆盖用户改动
 │   ├── test_hub_e2e.py            --hub-root 路径校验
-│   └── test_hub_real_pkgs.py      用本机真实镜像包验证登记链路
+│   ├── test_hub_real_pkgs.py      用本机真实镜像包验证登记链路
+│   ├── test_stages.py             阶段表可切换（追加会让导出掉点，反面用例钉住）
+│   ├── test_full_check.py         全量检查：离线判定、四态、总数探测、三路差集、报告
+│   └── test_log_levels.py         日志分级只看行首标记（含 [检查] 行）
 ├── preview/                       本地演示包（无 GitHub 时可打开）
 ├── sample/                        示例数据（结构同 preview/data）
 ├── data/                          开发/调试用数据样例
@@ -103,6 +107,20 @@ gh-mirror-<owner>-<name>-<date>/
     ├── externals/                 PR/Issue/Release 正文外链图片
     └── <repo images...>
 ```
+
+跑过 `--check-full` 之后，包里会多一个 `log/` 目录（不是每次导出都生成）：
+
+```
+gh-mirror-<owner>-<name>-<date>/
+├── index.html / css / js / data / assets   ← 查看器入口，包根只放这些
+└── log/
+    ├── full-check.json           检查结果（机器可读，schema 见 §4.1.1）
+    └── full-check.md             检查报告（人读，可发给别人）
+```
+
+`log/` 既不在 `data/` 下、也不进 `manifest.json`：查看器完全不认识它，
+删掉对整个镜像包毫无影响。放在子目录而不是包根，是为了让用户拷包 /
+目录对照时不被两个报告文件干扰。
 
 ## 3. 数据流向
 
@@ -228,6 +246,23 @@ python export.py --repo owner/name --full   # 强制全量
 `progress()` 据此算出**全局加权百分比 `overall`**（0-100），GUI 直接使用该值驱动
 进度条，因此整条进度是连续的，不会再出现「阶段切换时百分比重置 / 倒退」。
 
+**两张表，靠 `set_stage_table(kind)` 整表切换，不许往同一张表里追加**：
+
+| 表 | 用途 | 项数 |
+|----|------|------|
+| `STAGES` | 导出流水线 | 17 |
+| `CHECK_STAGES` | 全量检查（`fullcheck.run()`） | 6 |
+
+`_STAGE_ORDER` / `_STAGE_WEIGHT` / `_STAGE_INDEX` 由 `set_stage_table()` **原地改写**，
+两个入口各切一次（`export()` 切 `"export"`、`fullcheck.run()` 切 `"check"`）。
+表名拼错直接抛 `ValueError`，不静默降级成「进度条不动」。
+
+> **为什么不能追加**：实测把检查阶段 `append` 进 `STAGES` 后，导出最后一帧的
+> `overall` 从 100 掉到 96~98 —— 新追加的阶段从未被上报，却已经进了
+> `live_weight` 的分母（`skipped_names` 只剔除「本轮确实跳过的」，不剔除
+> 「还没走到的」）。日志完全正常，只有进度条永远差那一截，属于静默回归。
+> `tests/test_stages.py` 用一条反面用例把这个坑钉住。
+
 机器行字段：
 
 | 字段 | 含义 |
@@ -239,15 +274,17 @@ python export.py --repo owner/name --full   # 强制全量
 
 约定：
 
-- **新增阶段必须在 `STAGES` 中登记**，否则该段进度会缺失（同时更新 AGENTS.md 的既有约定）。
+- **新增阶段必须在对应的阶段表中登记**（导出改 `STAGES`、检查改 `CHECK_STAGES`），
+  否则该段进度会缺失（同时更新 AGENTS.md 的既有约定）。
 - 为避免「边跑边改分母」导致百分比忽高忽低，分母按**本轮实际会执行的阶段**计算：
   出现在当前阶段之前、但本轮从未出现过的阶段视为跳过（`--no-assets` / `--skip-details`），
   其权重在分子与分母中一并剔除，`stage_idx` / `stage_n` 也按剔除后重新编号。
   `_LAST_OVERALL` 做单调保护，兜底保证百分比只增不减。
 - `_SEEN_STAGES` / `_STAGE_DECLARED` / `_LAST_OVERALL` 都是**单轮状态**（模块级全局，
   进程启动时只初始化一次）。GUI 在同一进程内连续导出多个组合，因此 `export()` 开头
-  必须调用 `reset_progress()` 清零：否则上一轮遗留的 100% 会被单调保护带进新一轮，
-  首帧即显示 100%（切换组合后「进度条一下冲到 100」的已知 bug），跳过阶段的折算也会失效。
+  必须调用 `reset_progress()` 清零（`set_stage_table()` 内部已包含这一步）：否则上一轮
+  遗留的 100% 会被单调保护带进新一轮，首帧即显示 100%（切换组合后「进度条一下冲到
+  100」的已知 bug），跳过阶段的折算也会失效。
 - **命中缓存的条目也要计入 `done`**：PR / Issue / Commit / 图片在增量模式下大量复用缓存，
   若只在真正发起网络请求时上报，纯增量导出会出现进度条长时间不动。所有循环的上报点
   都放在 `continue` 之前。
@@ -266,6 +303,73 @@ python export.py --repo owner/name --full   # 强制全量
 - 日志的人类可读格式（`  阶段 [done/total pct%] · note`）与 CLI 行为保持不变；
   GUI 与 exporter 版本错配时，任一方缺新字段都能退回旧逻辑，双向兼容。
 
+### 4.1.1 全量检查（`fullcheck.py`）
+
+判断一个**已经导出的镜像包**全不全，不重新拉一遍。它与导出是两条独立流水线：
+`fullcheck.run(args)` 只读现有包、只写两份报告，不碰 `data/*.js` 与 `viewer/`。
+
+```
+--out 指向的镜像包
+   → collect_local_facts()     读 data/*.js + assets/.index.json（复用 export.load_previous_export）
+   → offline_items()           纯离线判定：详情空洞 / 历史断链 / 树与图片覆盖
+   → probe_remote_totals()     GraphQL 一次拿 6 项 totalCount（REST Link 兜底）
+   → apply_remote_totals()     合并成 完整 / 不完整 / 无法判断 / 已跳过
+   → diff_commits() + diff_remote_tree()   列出「缺哪些」（compare / git/trees）
+   → build_report() → log/full-check.json + log/full-check.md
+```
+
+**四态模型**（这是本模块的核心纪律，改判定前先读）：
+
+| 状态 | 含义 | 触发条件 |
+|------|------|----------|
+| `complete` | 完整 | 远端总数拿到了，且本地不少 |
+| `incomplete` | 不完整 | 有确凿证据：撞上限 / 成功标记缺失 / 差集非空 / `tree.truncated` |
+| `unknown` | 无法判断 | 远端取不到，或旧包 `meta` 没有自述字段 |
+| `skipped` | 已跳过 | 包是 `--skip-details` / `--no-contents` / `--no-assets` / `--no-branches` 导出的 |
+
+**为什么必须四态**：现网的历史包都没有 `meta.options` / `limits.tags`，二态判定
+会让新版一上线就把所有旧包标成「不完整」，用户从此不信这个按钮。
+
+**两套完整性分开算，不许混成一个分数**：
+
+| 概念 | 判据 | 需要联网 | 会因远端前进变红 |
+|------|------|----------|------------------|
+| 回溯完整性 | 从本地主干 tip 沿 `parents` 走，父提交在本地是否有**真实记录**（stub 占位不算） | 否 | 否 |
+| 同步完整性 | 远端当前状态 vs 本地包 | 是 | 是（本意如此） |
+
+**基准 sha 的硬约束**：文件树与图片的比对基准是**本地导出时的 tip**
+（`graph.refs.branches[默认分支]`），不是远端 HEAD。拿 HEAD 去比，远端每推一次
+本地就「少一堆文件」——那是假缺失，会把用户骗去重导一遍。
+
+**远端总数的接口选择**：`/issues` 是**游标分页**（`after=…`），实测响应里没有
+`Link: rel="last"`，所以 issues 总数只能走 GraphQL `issues.totalCount`；
+GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls`、`/tags`、
+`/releases`、`/branches`、`/commits` 都能用 `Link` 兜底。
+
+**报告字段**（`full-check.json`，`schema` 用于将来演进）：
+
+| 字段 | 含义 |
+|------|------|
+| `repo` / `checked_at` / `schema` | 仓库、检查时间、报告结构版本 |
+| `baseline.local_tip` / `remote_head` / `exported_at` / `offline_only` | 比对基准；`offline_only` 为真表示没联网 |
+| `items[]` | `key` / `label` / `unit` / `local` / `remote` / `status` / `reason` / `missing` / `missing_count` / `hint` / `fix_param` / `fix_value` |
+| `summary` | 总状态 + `incomplete` / `unknown` / `skipped` / `complete` 四组键名 |
+| `brief` | **两句话总结**：`level`（`warn` / `info` / `success`）+ `lines`（1~2 句） |
+
+**`brief` 是界面提示条的唯一样本**（见 `fullcheck.brief()`）：有漏时第一句说漏了什么、
+第二句说把哪个参数设到多少；没漏时一句话「全量检查通过，镜像已包含全部内容」。
+界面只按 `level` 选颜色（黄 / 蓝 / 绿），**不在界面里另拼文案**。
+其中「设到多少」来自条目的 `fix_param` / `fix_value`（结构化字段），
+不从中文 `hint` 里抠字——抠字既不可靠也不可测。
+
+条目固定 12 项：`commits` `prs` `issues` `tags` `releases` `branches`
+`pr_details` `issue_comments` `commit_diffs` `files` `images` `body_images`。
+`missing` 最多留 50 条（`MISSING_KEEP`），再多就该直接「重导一轮」而不是列清单。
+
+**报告不进 `data/`**：`manifest.json`、`viewer/index.html` 的 script 顺序、hub 统计
+口径都按 `data/` 白名单走，多一个文件就要连带改三处，而内网查看器并不需要知道
+检查结果。报告写盘包在 `cancel_blocked()` 里，与导出收尾同口径。
+
 ### 4.2 `app_gui.py` + `ui/`（外网图形界面，PyQt6 + PyQt6-Fluent-Widgets）
 
 分层（改界面代码前先看清边界）：
@@ -273,7 +377,7 @@ python export.py --repo owner/name --full   # 强制全量
 | 文件 | 职责 |
 |------|------|
 | `app_gui.py` | 只做启动：补 `sys.path`、自检界面依赖（缺 PyQt6 / qfluentwidgets 时用 `MessageBoxW` 给出可操作提示，而不是 windowed exe 里「窗口一闪而退」）、创建 `QApplication` 并拉起主窗口 |
-| `ui/window.py` | 主窗口与控制器：组合读写、Token 掩码、导出线程、进度、控件锁定、对话框 |
+| `ui/window.py` | 主窗口与控制器：组合读写、Token 掩码、导出线程 / 检查线程、进度、控件锁定、对话框 |
 | `ui/panels.py` | 导出页布局（表单卡片直排 + 底部操作栏 / 日志 / 状态栏，无滚动区） |
 | `ui/widgets.py` | SectionCard（无标题卡片）/ FormRow / ProgressPanel / ActionBar / LogPanel / TextInputDialog |
 | `ui/theme.py`、`ui/theme_manager.py`、`ui/icons.py` | 设计令牌、深浅色主题、窗口图标 |
