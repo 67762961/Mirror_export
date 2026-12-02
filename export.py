@@ -1510,6 +1510,37 @@ def merge_image_map(prev_map: dict | None, new_map: dict | None, out: Path) -> d
     return merged
 
 
+def build_meta_self_description(args, incremental: bool) -> dict:
+    """把「这轮用了什么上限、开了哪些跳过选项」整理成 meta 里的自述块。
+
+    只有记下这两块，全量检查（`fullcheck`）才能分清「撞上限导致的缺失」与
+    「用户主动跳过的项」——否则一个 `--skip-details` 导出的包会被误报成
+    「PR 详情不全」、`--no-assets` 的包会被误报成「图片全缺」。
+
+    旧包没有这两块字段，检查侧一律记 `unknown`（而不是报缺）。
+    取值全部走 `getattr` 兜底：GUI 传的是手搓的 `NS`，将来新增参数时可能漏字段，
+    不能让一次导出因为「少个属性」直接 `AttributeError` 崩掉。
+    """
+    limits = {
+        "prs": args.max_prs,
+        "issues": args.max_issues,
+        "commits": args.max_commits,
+        "tags": args.max_tags,
+        "branches": getattr(args, "max_branches", 100),
+        "branch_commits": getattr(args, "max_branch_commits", 100),
+        "branch_diffs": getattr(args, "max_branch_diffs", 30),
+        "file_bytes": args.max_file_bytes,
+    }
+    options = {
+        "skip_details": bool(getattr(args, "skip_details", False)),
+        "no_assets": bool(getattr(args, "no_assets", False)),
+        "include_contents": bool(getattr(args, "include_contents", True)),
+        "no_branches": bool(getattr(args, "no_branches", False)),
+        "incremental": bool(incremental),
+    }
+    return {"limits": limits, "options": options}
+
+
 def export(args) -> Path:
     # 每轮导出都必须重置进度状态：GUI 在同一进程内连续导出多个组合时，
     # 上一轮遗留的 overall=100 会让新一轮首帧直接显示 100%（见 reset_progress）。
@@ -1608,13 +1639,9 @@ def export(args) -> Path:
         "exporter": "Mirror_export",
         "incremental": incremental and bool(prev),
         "image_map": {},
-        "limits": {
-            "prs": args.max_prs,
-            "issues": args.max_issues,
-            "commits": args.max_commits,
-            "branches": getattr(args, "max_branches", 100),
-            "file_bytes": args.max_file_bytes,
-        },
+        # limits / options 是**给全量检查（fullcheck）用的自述信息**，见
+        # build_meta_self_description 的说明。
+        **build_meta_self_description(args, incremental),
     }
 
     # --- tags & releases ---
