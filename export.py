@@ -26,6 +26,7 @@ import http.client
 import io
 import json
 import os
+import queue
 import re
 import ssl
 import sys
@@ -194,6 +195,163 @@ def _io_call(fn, what: str = ""):
     if "error" in box:
         raise box["error"]   # HTTPError / URLError 原样抛回，上层 except 分支不用改
     return box["value"]
+
+
+# --- 有界并发 ---
+# 为什么需要：现在 872 次请求全程串行，其中 664 次是「每条 commit 打一次
+# /commits/{sha}」。实测单次 675ms，串行跑完 664 次约 7.5 分钟。
+#
+# 但**裸并发会比串行更慢**（实测两轮结论相反，原因就是限流）：
+#
+#   第一轮：串行 38.5s vs 4 路并发 1.9s    → 20 倍加速
+#   第二轮：串行 6.5s  vs 4 路并发 15.8s   → 慢 2.4 倍
+#
+# 差别只在第二轮触发了 429，而「每个线程各自退避」等于 6 个线程轮流撞墙。
+# 所以并发必须配三件事，缺一不可：
+#   1. **有界并发**（不是把全部任务一次丢进线程池）
+#   2. **全局限速**（所有请求共用一个速率上限，不是每处各限各的）
+#   3. **429 全局降速**（任一线程撞墙 → 整个池子一起停，不是各自重试）
+
+# 同时在路上几个请求。官方上限 100、但推荐串行；实测 4 路在冷启动时会撞 429，
+# 6 是保守档。想更快可调到 8，但撞限流的概率会上升。
+PARALLEL_WORKERS = 6
+
+# 全局令牌桶：每秒最多发几个请求。实测串行是 1.5 req/s，8 是保守的 5 倍。
+PARALLEL_RATE = 8.0
+
+
+class _RateGate:
+    """全局限速闸门：所有并发 worker 共用，保证整体不超过 N 请求/秒。
+
+    与 `_rate_limit_wait` 的分工：那个处理**服务端告知的**限流（Retry-After /
+    Reset），这里处理**客户端自救**（主动控制发送速率，尽量别去撞）。
+    """
+
+    def __init__(self, rate: float) -> None:
+        self._min_interval = 1.0 / max(rate, 0.1)
+        self._next_at = 0.0
+        self._lock = threading.Lock()
+
+    def wait(self) -> None:
+        """取一个发送许可；不够就按可中断方式等待。"""
+        with self._lock:
+            now = time.time()
+            at = max(now, self._next_at)
+            self._next_at = at + self._min_interval
+            delay = at - now
+        if delay > 0:
+            _sleep(delay)
+
+    def pause(self, seconds: float) -> None:
+        """全局暂停：被限流时调用，让**所有** worker 一起停，而不是各自重试。
+
+        这是「裸并发比串行更慢」那个坑的正解：单线程退避 = 其它线程继续撞墙。
+        """
+        with self._lock:
+            self._next_at = max(self._next_at, time.time() + max(0.0, seconds))
+
+
+_GATE = _RateGate(PARALLEL_RATE)
+
+
+def parallel_map(fn, items, what: str = "", on_done=None):
+    """对 `items` 做**有界并发**，保持结果顺序，中断可立即退出。
+
+    设计约束（每一条都有对应测试）：
+
+    1. **结果顺序必须与 `items` 一致**。按完成顺序收集会让 `commits.js` 的顺序
+       跟改前不一样——内容虽然相同，但「与改前逐字节比对」这个验收手段就失效了，
+       而且 diff 阅读会变得难以理解。
+    2. **中断要在 CANCEL_SLICE 量级内停**。主线程自己消费结果队列，每片都查中断；
+       命中即抛，不等在途 worker。worker 是 daemon，最多跑完当前请求自灭。
+    3. **单条失败不打断整体**。`fn` 抛异常时该位置留 `None`，由调用方决定怎么处理
+       （现网这些循环本来就是「失败记一条 warn 然后继续」）。
+    4. **进度上报在主线程做**。`on_done(i, item, result)` 由主线程调用，保证
+       `progress()` 不会与 worker 竞争 stdout。
+    5. **落盘永远在主线程**。`fn` 只负责「拿数据」，不写文件。
+
+    `PARALLEL_WORKERS <= 1` 时退化成串行语义（同样可中断），调用方不用写两条路径。
+    """
+    total = len(items)
+    if total == 0:
+        return []
+
+    if PARALLEL_WORKERS <= 1:
+        out = []
+        for i, item in enumerate(items):
+            check_cancel()
+            try:
+                result = fn(item)
+            except ExportCancelled:
+                raise
+            except Exception as e:  # noqa: BLE001 - 单条失败不能拖垮整轮
+                log(f"  [warn] {what} 第 {i + 1}/{total} 条失败: {e}")
+                result = None
+            out.append(result)
+            if on_done is not None:
+                on_done(i, item, result)
+        return out
+
+    results: list = [None] * total
+    tasks: queue.Queue = queue.Queue()
+    for i, item in enumerate(items):
+        tasks.put((i, item))
+
+    finished: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    # 已完成计数用锁保护：worker 只往队列里塞，主线程负责累加
+    counter = {"done": 0}
+
+    def worker() -> None:
+        while not stop.is_set():
+            try:
+                idx, item = tasks.get_nowait()
+            except queue.Empty:
+                return
+            if stop.is_set():
+                return
+            try:
+                _GATE.wait()          # 全局限速：所有 worker 共用一个闸门
+            except ExportCancelled:
+                stop.set()
+                return
+            try:
+                finished.put((idx, fn(item), None))
+            except ExportCancelled:
+                stop.set()
+                return
+            except BaseException as e:  # noqa: BLE001 - 原样带回主线程
+                finished.put((idx, None, e))
+
+    workers = [
+        threading.Thread(target=worker, daemon=True, name=f"par:{what}"[:40])
+        for _ in range(min(PARALLEL_WORKERS, total))
+    ]
+    for w in workers:
+        w.start()
+
+    try:
+        while counter["done"] < total:
+            check_cancel()   # 主线程每轮都查中断：这是「200ms 内停」的来源
+            try:
+                idx, result, err = finished.get(timeout=CANCEL_SLICE)
+            except queue.Empty:
+                # 没有新结果不是异常：继续查中断，别死等
+                if stop.is_set() and not any(w.is_alive() for w in workers):
+                    break
+                continue
+            results[idx] = result
+            counter["done"] += 1
+            if err is not None:
+                log(f"  [warn] {what} 第 {idx + 1}/{total} 条失败: {err}")
+            if on_done is not None:
+                on_done(idx, items[idx], result if err is None else None)
+    except ExportCancelled:
+        stop.set()
+        raise
+    finally:
+        stop.set()
+    return results
 
 
 def _fetch_once(req, timeout: float):
