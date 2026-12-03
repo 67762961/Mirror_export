@@ -35,10 +35,18 @@ import export as ex  # noqa: E402
 
 
 def _patch(testcase, fake_urlopen, sleeps=None):
-    """替换 urlopen 与 _sleep；sleeps 收集每次等待的秒数。"""
-    saved = ex.urllib.request.urlopen
-    ex.urllib.request.urlopen = fake_urlopen
-    testcase.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
+    """替换请求 seam 与 _sleep；sleeps 收集每次等待的秒数。
+
+    mock 落点是 `_fetch_once` 而不是 `urlopen`：`api.github.com` 现在走连接池
+    （见 `export._HttpPool`），patch urlopen 已经拦不到请求了。
+    """
+    def fake_fetch(req, timeout=None):
+        resp = fake_urlopen(req, timeout)
+        return resp.read(), dict(resp.headers)
+
+    saved = ex._fetch_once
+    ex._fetch_once = fake_fetch
+    testcase.addCleanup(setattr, ex, "_fetch_once", saved)
     bucket = sleeps if sleeps is not None else []
     saved_sleep = ex._sleep
     ex._sleep = lambda s=0, *a, **k: bucket.append(s)

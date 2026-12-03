@@ -80,9 +80,16 @@ class TransportRetryTest(unittest.TestCase):
 
     def _run(self, script):
         fake = _ScriptedUrlopen(script)
-        saved = ex.urllib.request.urlopen
-        ex.urllib.request.urlopen = fake
-        self.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
+        # mock 落点是 `_fetch_once` 而不是 `urlopen`：api.github.com 现在走连接池
+        # （见 export._HttpPool），patch urlopen 已经拦不到请求了。
+        # `_fetch_once` 是「一次完整请求」的 seam，池内池外都经过它。
+        def fake_fetch(req, timeout=None):
+            resp = fake(req, timeout)
+            return resp.read(), dict(resp.headers)
+
+        saved = ex._fetch_once
+        ex._fetch_once = fake_fetch
+        self.addCleanup(setattr, ex, "_fetch_once", saved)
         return fake
 
     def test_incomplete_read_is_retried_and_succeeds(self):
@@ -145,11 +152,10 @@ class BranchOrderTest(unittest.TestCase):
         def raise_404(req, timeout=None):
             raise urllib.error.HTTPError(
                 "https://api.github.com/x", 404, "Not Found", {}, None)
-        fake = _ScriptedUrlopen([])
-        fake.calls = 0
-        saved = ex.urllib.request.urlopen
-        ex.urllib.request.urlopen = raise_404
-        self.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
+        # 落点是 _fetch_once（api.github.com 走连接池，patch urlopen 拦不到）
+        saved = ex._fetch_once
+        ex._fetch_once = raise_404
+        self.addCleanup(setattr, ex, "_fetch_once", saved)
 
         with self.assertRaises(RuntimeError) as ctx:
             ex.http_get("https://api.github.com/x", "t")
@@ -162,12 +168,11 @@ class BranchOrderTest(unittest.TestCase):
         验证方式是让它重试耗尽，检查最终提示里带的是 _transport_hint 的
         「连接异常」兜底，而不是被 HTTPError 分支误判。
         """
-        saved = ex.urllib.request.urlopen
-
         def raise_urlerr(req, timeout=None):
             raise urllib.error.URLError("name resolution failed")
-        ex.urllib.request.urlopen = raise_urlerr
-        self.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
+        saved = ex._fetch_once
+        ex._fetch_once = raise_urlerr
+        self.addCleanup(setattr, ex, "_fetch_once", saved)
 
         with self.assertRaises(RuntimeError) as ctx:
             ex.http_get("https://api.github.com/x", "t")

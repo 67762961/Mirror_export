@@ -153,32 +153,38 @@ class CancelBlockedTest(unittest.TestCase):
 
 
 class NetworkCheckpointTest(unittest.TestCase):
-    """网络原语在发请求之前就能退出（桩掉 urlopen，不联网）。"""
+    """网络原语在发请求之前就能退出（桩掉 _fetch_once，不联网）。
+
+    ⚠ mock 落点是 `_fetch_once` 而不是 `urlopen`：`api.github.com` 现在走连接池
+    （见 `export._HttpPool`），patch urlopen 已经拦不到请求了。`_fetch_once` 是
+    「一次完整请求」的 seam，池内池外都经过它。
+    """
 
     def setUp(self):
         ex.reset_cancel()
-        self._orig = urllib.request.urlopen
+        self._orig = ex._fetch_once
 
     def tearDown(self):
-        urllib.request.urlopen = self._orig
+        ex._fetch_once = self._orig
         ex.reset_cancel()
 
     def _no_network(self, *args, **kwargs):
         raise AssertionError("已请求中断，不应真的发请求")
 
     def test_http_get_exits_before_request(self):
-        urllib.request.urlopen = self._no_network
+        ex._fetch_once = self._no_network
         ex.request_cancel()
         with self.assertRaises(ex.ExportCancelled):
             ex.http_get("https://api.github.com/repos/x/y", None)
 
     def test_graphql_post_exits_before_request(self):
-        urllib.request.urlopen = self._no_network
+        ex._fetch_once = self._no_network
         ex.request_cancel()
         with self.assertRaises(ex.ExportCancelled):
             ex.graphql_post("token", "query { viewer { login } }")
 
     def test_fetch_image_bytes_exits_before_request(self):
+        # 图片不走连接池，仍然 patch urlopen
         urllib.request.urlopen = self._no_network
         ex.request_cancel()
         with self.assertRaises(ex.ExportCancelled):
@@ -231,9 +237,11 @@ class AbandonableIOTest(unittest.TestCase):
     def setUp(self):
         ex.reset_cancel()
         self._orig_urlopen = urllib.request.urlopen
+        self._orig_fetch_once = ex._fetch_once
 
     def tearDown(self):
         urllib.request.urlopen = self._orig_urlopen
+        ex._fetch_once = self._orig_fetch_once
         ex.reset_cancel()
 
     def _poke_after(self, delay):
@@ -296,7 +304,8 @@ class AbandonableIOTest(unittest.TestCase):
         def stuck_open(*args, **kwargs):
             time.sleep(30)
 
-        urllib.request.urlopen = stuck_open
+        # api.github.com 走连接池 → 落点是 _fetch_once
+        ex._fetch_once = stuck_open
         self._poke_after(0.1)
         t0 = time.time()
         with self.assertRaises(ex.ExportCancelled):
@@ -322,7 +331,8 @@ class AbandonableIOTest(unittest.TestCase):
         def stuck_open(*args, **kwargs):
             time.sleep(30)
 
-        urllib.request.urlopen = stuck_open
+        # graphql 也打 api.github.com → 落点同样是 _fetch_once
+        ex._fetch_once = stuck_open
         self._poke_after(0.1)
         t0 = time.time()
         with self.assertRaises(ex.ExportCancelled):

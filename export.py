@@ -23,9 +23,11 @@ import contextlib
 import gzip
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
+import ssl
 import sys
 import threading
 import time
@@ -195,9 +197,204 @@ def _io_call(fn, what: str = ""):
 
 
 def _fetch_once(req, timeout: float):
-    """单次 HTTP GET：连接 + 读完正文，整体作为一次可放弃 IO。"""
+    """单次 HTTP GET/POST：连接 + 读完正文，整体作为一次可放弃 IO。
+
+    `api.github.com` 走连接池（见 `_HttpPool`），其它 host 保持 urlopen 行为。
+    分流的理由只有一个：**`http.client` 不跟随重定向**。
+    """
+    host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+    if host in _POOL_HOSTS:
+        return _pooled_fetch(req, timeout)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read(), dict(resp.headers)
+
+
+# --- 连接复用 ---
+# 为什么需要：`urllib.request.urlopen` 每次调用都新建 TCP + TLS 连接；走本地代理时
+# 还要重新发一次 `CONNECT` 隧道。实测（代理场景 127.0.0.1:7897，各 20 次取中位）：
+#
+#   每次新建连接  234 ms/请求
+#   复用同一连接   97 ms/请求      → 省 137 ms/请求
+#
+# 872 次请求的包约省 2 分钟；PR-2 开并发后连接被多个 worker 共享，收益还会放大。
+#
+# ⚠ **只对 `_POOL_HOSTS` 开池**，理由见 `_pooled_fetch` 的注释。
+_POOL_HOSTS = {"api.github.com"}
+
+# 每个 host 最多留几条空闲连接。PR-2 的 6 路并发下 8 条够用且不至于把句柄耗光。
+_POOL_MAX_IDLE = 8
+
+
+class _HttpPool:
+    """按 host 复用的 HTTPS 连接池（线程安全）。
+
+    设计取舍：
+
+    1. **只缓存空闲连接，不限制在途数量**。并发上限是 PR-2 的事（`_ParallelMap`），
+       这里只解决「同一条连接能不能被下一次请求用上」。
+    2. **连接一律假定可能是坏的**。服务端会在 keep-alive 超时后悄悄关连接，
+       复用时才暴露成 `RemoteDisconnected` / `BadStatusLine`。`_pooled_fetch` 遇到
+       这类异常会丢连接、新建一条、重试一次——**只重试一次**，避免掩盖真故障。
+    3. **不缓存 TLS 上下文之外的状态**。代理配置在每次建连时现取，用户中途改
+       环境变量也能生效。
+    """
+
+    def __init__(self) -> None:
+        self._idle: dict[str, list] = {}
+        self._lock = threading.Lock()
+
+    def _proxy_for(self, host: str) -> tuple[str, int] | None:
+        """取该 host 该走的代理；不走代理返回 None。
+
+        用 `urllib.request.getproxies()` 而不是直接读环境变量：它同时认
+        `https_proxy` / `HTTPS_PROXY` / 系统代理设置，与 urlopen 的行为一致。
+        """
+        try:
+            proxies = urllib.request.getproxies()
+        except Exception:  # noqa: BLE001 - 取代理失败不该打死导出
+            return None
+        raw = proxies.get("https") or proxies.get("http") or ""
+        if not raw:
+            return None
+        # getproxies() 返回的可能是 "127.0.0.1:7897" 或 "http://127.0.0.1:7897"
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"http://{raw}")
+        if not parsed.hostname:
+            return None
+        return parsed.hostname, int(parsed.port or 8080)
+
+    def _new_conn(self, host: str, timeout: float):
+        proxy = self._proxy_for(host)
+        if proxy:
+            conn = http.client.HTTPSConnection(
+                proxy[0], proxy[1], timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+            # 隧道：让代理把后续字节转发到目标 host。必须在第一次 request 前调。
+            conn.set_tunnel(host, 443)
+        else:
+            conn = http.client.HTTPSConnection(
+                host, 443, timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+        return conn
+
+    def acquire(self, host: str, timeout: float):
+        with self._lock:
+            bucket = self._idle.get(host) or []
+            while bucket:
+                conn = bucket.pop()
+                # sock 为 None 表示对端已关（或从未连上），直接用会抛
+                if getattr(conn, "sock", None) is not None:
+                    conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
+                    return conn
+                self._close_quietly(conn)
+        return self._new_conn(host, timeout)
+
+    def release(self, host: str, conn) -> None:
+        with self._lock:
+            bucket = self._idle.setdefault(host, [])
+            if len(bucket) < _POOL_MAX_IDLE:
+                bucket.append(conn)
+                return
+        self._close_quietly(conn)
+
+    def discard(self, conn) -> None:
+        self._close_quietly(conn)
+
+    @staticmethod
+    def _close_quietly(conn) -> None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 - 关连接失败不影响任何事
+            pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                self._close_quietly(conn)
+
+
+_POOL = _HttpPool()
+
+
+def _pooled_fetch(req, timeout: float):
+    """走连接池的一次请求；异常语义与 `urllib.request.urlopen` 保持一致。
+
+    **为什么只给 `api.github.com` 用**：`http.client` **不会跟随重定向**。
+    实测 `https://github.com/{owner}/{repo}/raw/...` 返回 302 + 空 body，
+    而 `urlopen` 会自动跟到 `raw.githubusercontent.com` 拿到 6034 字节真内容。
+    图片下载走的正是这类会 302 的地址（user-attachments / github.com 直链），
+    进池就等于静默拿到空文件。API 端点不重定向，所以只给它开池。
+
+    **必须手工构造 `HTTPError`**：连接池路径拿不到 urllib 的异常包装。漏了这一步
+    `except urllib.error.HTTPError` 那条分支永远不触发——限流等待、401/403/404 的
+    提示全部失效，**而且不会有任何报错**，属于静默回归。
+    """
+    parsed = urllib.parse.urlparse(req.full_url)
+    host = (parsed.hostname or "").lower()
+    # path 必须带上 query，否则分页参数全丢（`?per_page=100&page=2` 会变成 `/pulls`）
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    method = (req.get_method() or "GET").upper()
+    body = req.data
+    headers = dict(req.header_items())
+
+    conn = _POOL.acquire(host, timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+    except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+            http.client.CannotSendRequest, http.client.NotConnected) as e:
+        # 复用到了一条对端已关的连接。丢掉它、新建一条、重试一次。
+        # **只重试一次**：再失败就是真故障，交给上层重试循环（它有退避与计数）。
+        #
+        # ⚠ 这里刻意**不**捕获宽泛的 `ConnectionError` / `OSError`：它们是
+        # 「网络真的断了」而不是「这条连接恰好过期」，拿它们触发重连会掩盖真故障、
+        # 让一次断网变成两次超时。只接「连接状态异常」这几个精确类型。
+        _POOL.discard(conn)
+        conn = _POOL._new_conn(host, timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+        except BaseException:
+            # 新建的连接也失败：这是真故障（网络断了 / 代理挂了），
+            # 不在这里继续重试，交给上层 http_get 的重试循环（它有退避与计数）。
+            _POOL.discard(conn)
+            raise
+
+    try:
+        payload = resp.read()
+        resp_headers = dict(resp.getheaders())
+        status = resp.status
+    except BaseException:
+        # 读正文失败（IncompleteRead 等）：连接状态未知，不能归还
+        _POOL.discard(conn)
+        raise
+
+    # 3xx 必须当错误抛，不能当内容返回——池只用于不重定向的 host，
+    # 真收到 3xx 说明前提被打破了，要让它响亮地失败而不是静默拿空 body。
+    if status >= 400 or status in (301, 302, 303, 307, 308):
+        _POOL.discard(conn)   # 错误响应的连接状态不可靠，别复用
+        # 用 dict 而不是 resp.headers：`_header_get` 认 dict，大小写无关的处理
+        # 已在它内部做掉。urlopen 抛的 HTTPError 带的是 HTTPMessage，两者都能被
+        # `_header_get` 读，行为一致。
+        #
+        # fp 必须传**已读出的正文**（包成 BytesIO）：上层 `http_get` 的错误分支
+        # 会调 `e.read()` 取 detail 拼进报错文案。传 None 会让 `e.read()` 抛
+        # AttributeError，把「403 限流」变成「AttributeError: 'NoneType'」。
+        raise urllib.error.HTTPError(
+            req.full_url, status, f"HTTP {status}", resp_headers, io.BytesIO(payload))
+
+    _POOL.release(host, conn)
+    return payload, resp_headers
+
 
 
 # --- 响应压缩 ---
@@ -547,8 +744,13 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                 except (TypeError, ValueError):
                     wait = 60
                 if wait > 0:
-                    log(f"  [rate-limit] 剩余 {remaining}，等待 {wait}s ...")
-                    _sleep(min(wait, 90))
+                    # 日志要说**实际**睡多久：单次等待被 _sleep 上限截到 90s，
+                    # 而 reset 可能在一小时后。写成「等待 1092s」会让人以为
+                    # 程序要睡满 18 分钟，实际只睡 90s 就继续下一轮。
+                    nap = min(wait, 90)
+                    log(f"  [rate-limit] 剩余 0（配额将在 {wait}s 后重置），"
+                        f"本轮先等 {nap}s ...")
+                    _sleep(nap)
             ctype = _header_get(resp_headers, "Content-Type")
             if "application/json" in ctype:
                 return json.loads(body.decode("utf-8")), resp_headers
@@ -575,7 +777,10 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                     log(f"  [rate-limit] HTTP {e.code}（无 Retry-After / Reset），"
                         f"按 {wait:.0f}s 退避 ...")
                 else:
-                    log(f"  [rate-limit] HTTP {e.code}，等待 {wait:.0f}s ...")
+                    # 日志要说**实际**睡多久：_sleep 单次上限 90s，而 reset 可能在
+                    # 一小时后。写「等待 1092s」会让人以为要睡满 18 分钟。
+                    log(f"  [rate-limit] HTTP {e.code}（{wait:.0f}s 后恢复），"
+                        f"本轮先等 {min(wait, 90):.0f}s ...")
                 _sleep(min(wait, 90))
                 continue
             if e.code >= 500:
@@ -1079,7 +1284,8 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
                     log(f"  [rate-limit] GraphQL HTTP {e.code}"
                         f"（无 Retry-After / Reset），按 {wait:.0f}s 退避 ...")
                 else:
-                    log(f"  [rate-limit] GraphQL HTTP {e.code}，等待 {wait:.0f}s ...")
+                    log(f"  [rate-limit] GraphQL HTTP {e.code}"
+                        f"（{wait:.0f}s 后恢复），本轮先等 {min(wait, 90):.0f}s ...")
                 _sleep(min(wait, 90))
                 continue
             if e.code >= 500:

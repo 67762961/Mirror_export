@@ -70,9 +70,14 @@ class _CaptureUrlopen:
 
 
 def _patch_urlopen(testcase, fake):
-    saved = ex.urllib.request.urlopen
-    ex.urllib.request.urlopen = fake
-    testcase.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
+    """把 mock 落在 `_fetch_once` 上（api.github.com 走连接池，patch urlopen 拦不到）。"""
+    def fake_fetch(req, timeout=None):
+        resp = fake(req, timeout)
+        return resp.read(), dict(resp.headers)
+
+    saved = ex._fetch_once
+    ex._fetch_once = fake_fetch
+    testcase.addCleanup(setattr, ex, "_fetch_once", saved)
     # 退避等待换成空转，避免测试真睡
     saved_sleep = ex._sleep
     ex._sleep = lambda *_a, **_k: None
@@ -101,9 +106,14 @@ class GzipRequestHeaderTest(unittest.TestCase):
         self.assertEqual(keys.get("accept-encoding"), "gzip")
 
     def test_image_download_does_not_send_accept_encoding(self):
-        """图片按 Content-Length 判上限，加 gzip 会让 2MB 的语义错乱。"""
+        """图片按 Content-Length 判上限，加 gzip 会让 2MB 的语义错乱。
+
+        图片**不走连接池**（会 302），所以这里 patch 的仍是 urlopen。
+        """
         fake = _CaptureUrlopen(b"\x89PNG", {"Content-Type": "image/png"})
-        _patch_urlopen(self, fake)
+        saved = ex.urllib.request.urlopen
+        ex.urllib.request.urlopen = fake
+        self.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
         ex.fetch_image_bytes("https://example.com/a.png", None, 1024)
         keys = {k.lower() for k in fake.seen_headers[0]}
         self.assertNotIn("accept-encoding", keys)
