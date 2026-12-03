@@ -544,8 +544,14 @@ def map_pr(item: dict, files: list | None = None, comments: list | None = None) 
         "assignees": [slim_user(a) for a in (item.get("assignees") or [])],
         "labels": [slim_label(l) for l in (item.get("labels") or [])],
         "milestone": slim_milestone(item.get("milestone")),
-        "comments": item.get("comments") or 0,
-        "review_comments": item.get("review_comments") or 0,
+        # /pulls 列表项**没有** comments / review_comments 字段（实测字段表里
+        # 只有 comments_url / review_comment_url）。这里写 0 属于「没问过就编数字」，
+        # 与「失败 ≠ 空结果」同一条纪律冲突，故一律写 None 表示未知：
+        #   · comments 由 PR 详情段抓到评论后回写真实条数；
+        #   · review_comments（行级评审意见）不在本镜像范围内，永远 None。
+        # 查看器用 `${pr.comments || 0}` 渲染，None 与 0 显示效果一致。
+        "comments": item.get("comments"),
+        "review_comments": item.get("review_comments"),
         "commits": item.get("commits") or 0,
         "changed_files": item.get("changed_files") or 0,
         "additions": item.get("additions") or 0,
@@ -1928,13 +1934,11 @@ def export(args) -> Path:
         # 复用判据：上轮「真的抓到了」才复用。旧缓存没有 *_fetched 标记时，
         # 退化为「有非空内容即视为成功」（空内容无法区分失败与空结果，宁可重拉一次）。
         old_files_ok = bool(old and (old.get("files_fetched") or old.get("files")))
+        # PR 评论只认**新键** pr_comments_fetched。
+        # 绝不能再认 comments_fetched：旧实现给所有 PR 写过假的 true，
+        # 认它就等于把「一条都没抓过」判成「已确认」，永远修不好。
         old_comments_ok = bool(
-            old
-            and (
-                old.get("comments_fetched")
-                or old.get("issue_comments")
-                or not (pr.get("comments") or 0)   # 本来就没有评论，无需抓取
-            )
+            old and (old.get("pr_comments_fetched") or old.get("issue_comments"))
         )
         if (
             incremental
@@ -1951,7 +1955,7 @@ def export(args) -> Path:
         comments = []
         pr_commits = []
         files_fetched = False
-        comments_fetched = False
+        pr_comments_fetched = False
         if not args.skip_details:
             try:
                 raw_files = paginate(f"{API}/repos/{repo}/pulls/{num}/files", token, 300, f"pr#{num} files")
@@ -1964,30 +1968,46 @@ def export(args) -> Path:
                 pr_commits = [map_commit(c, []) for c in raw_pc]
             except Exception as e:
                 log(f"  [warn] PR#{num} commits 失败: {e}")
-            if (pr.get("comments") or 0) > 0:
-                try:
-                    raw_c = paginate(f"{API}/repos/{repo}/issues/{num}/comments", token, 200, f"pr#{num} comments")
-                    comments = [
-                        {
-                            "user": slim_user(c.get("user")),
-                            "created_at": c.get("created_at"),
-                            "body": c.get("body") or "",
-                        }
-                        for c in raw_c
-                    ]
-                    comments_fetched = True
-                except Exception as e:
-                    log(f"  [warn] PR#{num} comments 失败: {e}")
-            else:
-                # 无评论：视为已确认，无需每轮重查
-                comments_fetched = True
+            # PR 对话评论**无条件抓一次**。
+            #
+            # 旧实现是 `if (pr.get("comments") or 0) > 0:`，但 `/pulls` 列表项
+            # 根本没有 comments 字段（实测字段表里只有 comments_url /
+            # review_comment_url），判断恒为假 → 走 else 分支写死
+            # `comments_fetched = True`。结果是：**所有包的 PR 对话评论从未被抓过**，
+            # 还被假标记伪装成「已确认」，全量检查也看不出来。
+            #
+            # 抓到空结果同样算「已确认」（comments_fetched = True），
+            # 下轮起靠 pr_comments_fetched 复用，不会每轮重拉。
+            try:
+                raw_c = paginate(f"{API}/repos/{repo}/issues/{num}/comments", token, 200, f"pr#{num} comments")
+                comments = [
+                    {
+                        "user": slim_user(c.get("user")),
+                        "created_at": c.get("created_at"),
+                        "body": c.get("body") or "",
+                    }
+                    for c in raw_c
+                ]
+                pr_comments_fetched = True
+            except Exception as e:
+                log(f"  [warn] PR#{num} comments 失败: {e}")
             n_pr_fetch += 1
         entry = map_pr(pr, files, comments)
         entry["merged"] = bool(pr.get("merged_at"))
         entry["commits_list"] = pr_commits
         # 成功标记：与 files 内容解耦，保证「抓到空结果」与「没抓到」可区分
         entry["files_fetched"] = files_fetched
-        entry["comments_fetched"] = comments_fetched
+        # PR 评论**必须用独立键**，不能沿用 comments_fetched：
+        # 旧实现那个恒假闸门给所有 PR 写过假的 comments_fetched=true，
+        # 键名相同就永远命中复用、永远不重抓。换键后旧包等价于「从来没有标记」，
+        # 本轮必然重抓一次，自愈。检查侧也只认这个新键（见 fullcheck.py）。
+        entry["pr_comments_fetched"] = pr_comments_fetched
+        entry.pop("comments_fetched", None)   # 顺手清掉旧键，避免两个键并存误导后人
+        # 列表接口没有 comments 字段，以实际抓取结果为准回写。
+        # 只有「抓全了」才写：paginate 上限 200，正好 200 说明被截断，
+        # 此时写 len() 反而会把真实条数改小。
+        if pr_comments_fetched and len(comments) < 200:
+            entry["comments"] = len(comments)
         prs.append(entry)
     prs.sort(key=lambda p: (p.get("number") or 0), reverse=True)
     log(f"  PRs: {len(prs)}（详情新拉 {n_pr_fetch}, 缓存复用 {n_pr_reuse}）")
@@ -2043,15 +2063,20 @@ def export(args) -> Path:
         if t_issue("Issues", i, len(raw_issues_all)):
             progress("Issues", i, len(raw_issues_all), f"#{num} {str(item.get('title') or '')[:40]}")
         old = prev_issues.get(num)
-        # 复用判据：同 PR 段。旧缓存无 comments_fetched 标记时，退化为
-        # 「有非空评论 / 本来就没有评论」才算成功，失败产生的空数组会被重拉。
+        # 复用判据：**只认成功标记或上轮存下的非空评论**。
+        #
+        # 曾经这里还有一条 `or not (item.get("comments") or 0)`（「上游说 0 条
+        # 就不用抓」）。它看似合理，实际是个死循环：老包（comments_fetched 是
+        # 后加的标记）里的无评论条目永远命中这条捷径 → 整条复用并 continue →
+        # 既不发请求、也永远不补标记 → 全量检查每轮都判它「评论没抓到」。
+        # 去掉之后，这类条目会重拉一次；抓到空结果同样写 comments_fetched=True
+        # （见下方 else 分支），一轮即收敛，此后永久复用。
+        #
+        # 注意：PR 段**不能**照搬这个写法 —— 旧包里 PR 的 comments_fetched 是
+        # 假 true（那个恒假闸门写出来的），没有标记可补，只能换新键，
+        # 见 PR 详情段的 pr_comments_fetched 与注释。
         old_comments_ok = bool(
-            old
-            and (
-                old.get("comments_fetched")
-                or old.get("issue_comments")
-                or not (item.get("comments") or 0)
-            )
+            old and (old.get("comments_fetched") or old.get("issue_comments"))
         )
         if (
             incremental
