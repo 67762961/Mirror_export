@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -397,6 +398,25 @@ def _http_error_hint(code) -> str:
     return ""
 
 
+def _transport_hint(err) -> str:
+    """把「传输层中断」翻译成可操作提示（补在错误信息前面）。
+
+    与 `_http_error_hint` 分开：那个按 HTTP 状态码翻译，这个按异常类型。
+    两者都会出现在最终错误里，`http_get` 的兜底路径把两个拼在一起。
+    """
+    if isinstance(err, http.client.IncompleteRead):
+        return "（响应正文没读完，连接中途被断开；属临时网络故障，可重试）"
+    if isinstance(err, http.client.RemoteDisconnected):
+        return "（服务端提前断开连接且未返回响应；可重试）"
+    if isinstance(err, (http.client.BadStatusLine, http.client.LineTooLong)):
+        return "（响应格式异常，通常是连接被中间设备截断；可重试）"
+    if isinstance(err, http.client.NotConnected):
+        return "（连接未建立；检查代理 / 防火墙设置）"
+    if isinstance(err, TimeoutError):
+        return "（读取超时；网络较慢或响应过大，可重试）"
+    return "（连接异常，可重试）"
+
+
 def http_get(url: str, token: str | None, accept: str = "application/vnd.github+json"):
     headers = {
         "Accept": accept,
@@ -447,12 +467,32 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
         except urllib.error.URLError as e:
             _sleep(BACKOFF ** attempt)
             last_err = e
+        except (http.client.HTTPException, OSError) as e:
+            # 传输层中断：连接被对端断开、正文没读完、状态行残缺、超时。
+            #
+            # **这一条必须排在 HTTPError / URLError 之后**：HTTPError 是 URLError
+            # 子类、URLError 是 OSError 子类，顺序反过来就永远走不到上面两条分支，
+            # 限流等待与 401/403/404 的提示全废。
+            #
+            # 为什么不接住就会打死整轮导出（实测）：http.client.IncompleteRead 的
+            # 继承链是 IncompleteRead → HTTPException → Exception，**既不是
+            # HTTPError 也不是 URLError，更不是 OSError**。以前它直接冒泡：
+            # 一次中途断流就让导出停在「拉取 pull requests ...」，一次重试都没有。
+            # 同类还有 RemoteDisconnected / BadStatusLine / LineTooLong /
+            # NotConnected —— 都属于「重试一下很可能就好」的临时故障。
+            last_err = e
+            log(f"  [warn] 连接中断（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
+                f"{type(e).__name__}: {e}")
+            _sleep(BACKOFF ** attempt)
     if last_err is None:
         raise RuntimeError(f"请求失败 {url}: 重试 {MAX_RETRIES} 次仍未成功（未捕获到具体异常）")
     # 兜底路径同样附可操作提示：403/429/5xx 走重试耗尽时，光有
     # "HTTP Error 403: HTTP 403" 用户仍不知道是限流还是权限问题。
     code = getattr(last_err, "code", None)
-    raise RuntimeError(f"请求失败 {url}{_http_error_hint(code)}: {last_err}")
+    raise RuntimeError(
+        f"请求失败 {url}{_http_error_hint(code)}: "
+        f"{_transport_hint(last_err)}{last_err}"
+    )
 
 
 def paginate(url: str, token: str | None, max_items: int, label: str):
@@ -915,7 +955,15 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
         except urllib.error.URLError as e:
             _sleep(BACKOFF ** attempt)
             last_err = e
-    raise RuntimeError(f"GraphQL 请求失败: {last_err}")
+        except (http.client.HTTPException, OSError) as e:
+            # 与 http_get 同一漏洞、同一修法：IncompleteRead 等传输层中断
+            # 既不是 HTTPError 也不是 URLError，以前会直接冒泡打死整轮检查。
+            # 顺序同样必须排在 HTTPError / URLError 之后。
+            last_err = e
+            log(f"  [warn] GraphQL 连接中断（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
+                f"{type(e).__name__}: {e}")
+            _sleep(BACKOFF ** attempt)
+    raise RuntimeError(f"GraphQL 请求失败{_transport_hint(last_err)}: {last_err}")
 
 
 def map_html_to_aliases(htmls: list, pending: set, aliases: dict) -> None:

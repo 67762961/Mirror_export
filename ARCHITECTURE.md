@@ -232,6 +232,19 @@ python export.py --repo owner/name --full   # 强制全量
   未赋值而出现），用户无法判断是限流、权限还是网络。两条出口（致命错误 / 重试耗尽）都要附
   可操作提示：401→Token 无效或过期；403→权限不足或限流；404→资源不存在或无权限；5xx→服务端错误。
   `409`（空仓库）等特殊码按普通 HTTP 错误处理，不做无限重试。
+- **重试的分支顺序（踩过，别动）**：`except HTTPError` → `except URLError` →
+  `except (http.client.HTTPException, OSError)`。三者是层层包含关系
+  （`HTTPError ⊂ URLError ⊂ OSError`），把兜底那条写到前面会让前两条永远不执行，
+  限流等待与 401/403/404 提示**静默失效**，没有任何报错。
+- **传输层中断必须重试**：`http.client.IncompleteRead` 的链是
+  `IncompleteRead → HTTPException → Exception`，**不在 `HTTPError`/`URLError` 里**。
+  只接后两者时，「响应正文没读完」会一次都不重试直接冒泡打死整轮导出
+  （现场实测：拉 PR 列表 `IncompleteRead(725407 bytes read, 58291 more expected)`）。
+  同族还有 `RemoteDisconnected` / `BadStatusLine` / `LineTooLong` / `NotConnected` / 超时，
+  统一由最后一个分支接住、`[warn]` 记一行「第 N/M 次，重试」再退避。
+  `graphql_post` 有同一处结构，也必须有这个分支。
+  错误文案用 `_transport_hint()`（按异常类型）与 `_http_error_hint()`（按状态码）拼。
+  `tests/test_http_retry.py` 守着重试生效与分支顺序两件事。
 - `paginate`：`per_page=100` 翻页，`max_items<=0` 表示尽量拉全；
 - `map_pr` / `map_issue` / `map_commit` / `map_file`：把 GitHub API 裁剪成镜像用的精简结构；
 - `export()` 内 branches 段：分支清单 + 头部摘要 + 与默认分支对比，含纯落后分支的 0 请求快路径；
