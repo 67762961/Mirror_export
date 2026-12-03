@@ -362,9 +362,12 @@ GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls
 其中「设到多少」来自条目的 `fix_param` / `fix_value`（结构化字段），
 不从中文 `hint` 里抠字——抠字既不可靠也不可测。
 
-条目固定 12 项：`commits` `prs` `issues` `tags` `releases` `branches`
-`pr_details` `issue_comments` `commit_diffs` `files` `images` `body_images`。
+条目固定 13 项：`commits` `prs` `issues` `tags` `releases` `branches`
+`pr_details` `pr_comments` `issue_comments` `commit_diffs` `files` `images` `body_images`。
 `missing` 最多留 50 条（`MISSING_KEEP`），再多就该直接「重导一轮」而不是列清单。
+
+`SCHEMA_VERSION` 记录报告结构版本（当前 **2**；1→2 就是新增 `pr_comments`）。
+外部脚本按 `key` 索引 `items`、忽略不认识的 key 即可，不要按数组下标取。
 
 **报告不进 `data/`**：`manifest.json`、`viewer/index.html` 的 script 顺序、hub 统计
 口径都按 `data/` 白名单走，多一个文件就要连带改三处，而内网查看器并不需要知道
@@ -616,8 +619,8 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 
 | 文件 | 顶层类型 | 核心字段 |
 |------|----------|----------|
-| `meta.js` | object | `repo`、`default_branch`、`exported_at`、`incremental`、`limits`、`file_stats`、`image_map` |
-| `prs.js` | array | `number`、`title`、`state`、`merged`、`files[]`、`issue_comments[]`、`commits_list[]` |
+| `meta.js` | object | `repo`、`default_branch`、`exported_at`、`incremental`、`limits`、`options`、`file_stats`、`image_map` |
+| `prs.js` | array | `number`、`title`、`state`、`merged`、`comments`、`files[]`、`issue_comments[]`、`commits_list[]`、`pr_comments_fetched` |
 | `issues.js` | array | `number`、`title`、`state`、`issue_comments[]`、`closed_by_pr` |
 | `commits.js` | array | `sha`、`message`、`files[]`、`stats`、`has_diff`、`parents[]` |
 | `tags.js` | array | `name`、`sha` |
@@ -647,8 +650,9 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 |------|----------|------|
 | Commit 列表 | sha | 本轮窗口外的历史 commit 全部保留（无限累积） |
 | Commit diff | `has_diff` 或 `files` 非空 | 不重复拉 `/commits/{sha}`；**失败/超预算的条目不带 `files` 键**，下轮会重试 |
-| PR 详情 | `updated_at` 相同且 `files_fetched`（旧包退化为 `files` 非空） | 整条复用；失败产生的空 `files` 不再被当成已完成 |
-| Issue 详情 | `updated_at` 相同且 `comments_fetched`（旧包退化为 `issue_comments` 非空 / 本就无评论） | 整条复用 |
+| PR 详情 | `updated_at` 相同、`files_fetched`（旧包退化为 `files` 非空）**且** `pr_comments_fetched`（或 `issue_comments` 非空） | 整条复用；失败产生的空 `files` 不再被当成已完成 |
+| Issue 详情 | `updated_at` 相同且 `comments_fetched`（旧包退化为 `issue_comments` 非空） | 整条复用 |
+| PR 评论 | `updated_at` 相同且 `pr_comments_fetched`（或 `issue_comments` 非空） | 与 PR 详情同一判断，见下表「两个键不能合并」 |
 | Issue closed_by | 缓存中已有 `closed_by_pr` 字段（含 null） | 不再查 timeline |
 | 文件正文 | path 的 blob sha 未变 | 复用 `contents` |
 | 图片（树内） | `assets/.index.json` 中 path/sha 一致且文件存在 | 跳过下载 |
@@ -664,6 +668,28 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 > `--skip-details` 永久固化成「已完成」，此后调大 `--max-commit-diffs` 也补不回来。
 > 因此 commit diff 用「`files` 键是否存在」、PR/Issue 用显式 `files_fetched` /
 > `comments_fetched` 标记来表达「已确认」，失败条目一律不带这些成功标记。
+>
+> **两个评论标记键不能合并**（这一条是踩出来的，改之前务必读完）：
+>
+> | 键 | 用在 | 为什么 |
+> |---|---|---|
+> | `comments_fetched` | Issue | `/issues` 列表项**带** `comments` 字段，「上游说 0 条」是可靠信息 |
+> | `pr_comments_fetched` | PR | `/pulls` 列表项**没有** `comments` 字段（只有 `comments_url` 等 URL 字段） |
+>
+> 旧实现是 `if (pr.get("comments") or 0) > 0:` —— 在 `/pulls` 列表下**恒假**，
+> 走 else 写死 `comments_fetched = True`。实测某机 99 个 PR 里 93 个是这种**假 true**，
+> 一条对话评论都没抓过，却因为标记"已确认"而永远复用、永远暴露不出来。
+> 键名相同就救不了（复用命中即跳过），所以 PR 侧换新键；旧包等价于「从未标记」，
+> 升级后第一轮必然重抓一次，此后收敛。
+>
+> **判据只有一份实现**：`export.comment_reuse_ok(kind, old)` /
+> `pr_reuse_ok` / `issue_reuse_ok`。它曾经内联在 `export()` 的循环体里，
+> 想测就得跑整轮联网导出，于是长期零测试覆盖——那正是上述缺陷能潜伏数月的直接原因。
+> 新增可复用字段时，请沿用这个形状：**纯函数 + 单测**，不要写回循环体。
+>
+> **不再接受「上游计数为 0」作为免标记理由**：那会让老包里的无评论条目永远
+> 命中复用捷径、永远补不上标记，与全量检查形成死循环（检查侧认标记，导出侧不写）。
+> 现在这类条目会重拉一次评论，抓到空结果同样写标记，一轮收敛。
 >
 > **跨轮派生字段不得依赖缓存命中分支**：像 `related_pr_nums` 这种「只由本轮已拿到的
 > 数据派生」的字段，必须在复用判断**之前**无条件计算。否则命中缓存时会缺失该字段，

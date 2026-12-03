@@ -98,5 +98,10 @@
 - 表格类组件里，**表头与数据必须使用同一种对齐**：数值列 `th` 和 `td` 都要带同一个类（仓库表用 `.num`），否则「表头左对齐、数字右对齐」看起来就是纵列歪的（用户反馈过）。
 - 仓库表的列宽布局（改之前先读）：`table-layout: fixed` + 两侧定宽（`.repo-col` 26% / `.time-col` 19%）+ 中间 `calc(55% / 7)` 等分。计数列等宽居中、表头与数字同一条中心线。最小列宽由**最长的表头**决定（`Issue(open)` 实测 57.7px + 内边距 28 = 86px），低于它表头会被挤断。窄屏 <900px 退回 `auto` 布局并给 `min-width: 86px`，宁可不等宽也不裁字。**不要用内容自适应来定列宽**：位数变化会让列宽跳动，「每列等宽、中心对齐」的观感立刻消失。
 - 「选项」行现有 5 个勾选框，行内间距取 `theme.OPTIONS_ROW_SPACING`（12px，不再是行内写死的 18px）。实测最窄 913 下仍余 244px、最小高度不变（735 / 637）；**再加勾选框前必须先量**，别把这一行撑到换行——换行会直接顶高最小高度，进而挤不进 1366×768 的可用高度 728。
-- `tests/` 是本项目唯一的自动化测试目录（标准库 `unittest`，不联网）。改 `write_hub_root` / `read_hub_order` / `--hub-root` 校验后必须跑 `python -m unittest discover -s tests`；本机若 `python` 不可用，用 `D:\ENGINEERING\Python\_dsh_probe2.exe`。
+- `tests/` 是本项目唯一的自动化测试目录（标准库 `unittest`，不联网）。改 `write_hub_root` / `read_hub_order` / `--hub-root` 校验，或改任何增量复用判据（`comment_reuse_ok` / `pr_reuse_ok` / `issue_reuse_ok`）后，必须跑一遍全量测试。
+- **跑测试必须用能直接执行的解释器路径**（本机实测，写进文档是为了别再有人照抄一条跑不通的命令）：
+  - ✅ 推荐：`& 'D:\ENGINEERING\Python\_dsh_probe2.exe' -m unittest discover -s tests`
+  - ⚠️ `python`（PATH 里指向 `D:\ENGINEERING\Python\python.exe`）**在本机 PowerShell 里跑不了**，报 `请求的操作需要提升 (os error 740)`——它是需要提权的启动器。文档里的 `python …` 示例在别的机器上通常没问题，本机请改用上面那条。
+  - ❌ **禁止用 `python3`**：本机它命中 Windows Store 占位程序，**静默失败、退出码 0、零输出**，看起来像"测试全过了"，实际一个都没跑（实测踩过）。
+  - 需要绝对稳妥时，先 `& <解释器> -c "import sys; print(sys.executable, sys.version)"` 确认能跑再继续。
 - 修改或新增算法/数据结构前，必须先阅读 ARCHITECTURE.md，确认数据流和调用链。
