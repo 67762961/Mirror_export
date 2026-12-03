@@ -27,10 +27,7 @@ from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import QApplication, QFileDialog
 from qfluentwidgets import (
-    InfoBar,
-    InfoBarPosition,
     MessageBox,
-    PushButton,
     qconfig,
 )
 from qfluentwidgets.window.fluent_window import FluentWindowBase
@@ -56,7 +53,7 @@ from . import theme_manager
 from .icons import app_icon
 from .panels import ExportPage
 from .theme import DESIGN_SIZE, WINDOW_MIN_WIDTH
-from .widgets import TextInputDialog, WrappedInfoBar
+from .widgets import NoticeBar, TextInputDialog
 
 ROOT = app_root()
 EXE_DIR = exe_dir()
@@ -255,18 +252,16 @@ class MainWindow(FluentWindowBase):
     def _copy_log(self) -> None:
         text = self.page.log.to_plain_text()
         if not text.strip():
-            InfoBar.info("日志为空", "还没有可复制的内容", parent=self,
-                         position=InfoBarPosition.TOP, duration=2000)
+            NoticeBar.info("日志为空", "还没有可复制的内容", parent=self, duration=2000)
             return
         QApplication.clipboard().setText(text)
-        InfoBar.success("已复制", f"共 {len(text.splitlines())} 行日志已复制到剪贴板",
-                        parent=self, position=InfoBarPosition.TOP, duration=2000)
+        NoticeBar.success("已复制", f"共 {len(text.splitlines())} 行日志已复制到剪贴板",
+                          parent=self, duration=2000)
 
     def _save_log(self) -> None:
         text = self.page.log.to_plain_text()
         if not text.strip():
-            InfoBar.info("日志为空", "还没有可保存的内容", parent=self,
-                         position=InfoBarPosition.TOP, duration=2000)
+            NoticeBar.info("日志为空", "还没有可保存的内容", parent=self, duration=2000)
             return
         default_name = f"mirror-export-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
         path, _ = QFileDialog.getSaveFileName(
@@ -676,34 +671,24 @@ class MainWindow(FluentWindowBase):
     # ---------- 完成/失败提示 ----------
     def _notify_success(self) -> None:
         """成功提示条：带「打开输出目录」按钮，省得再去操作栏点一次。"""
-        bar = InfoBar.success(
+        NoticeBar.success(
             "导出完成",
             "可以把整个输出目录拷进内网，双击 index.html 浏览",
-            parent=self,
-            position=InfoBarPosition.TOP,
-            duration=6000,
-            isClosable=True,
+            parent=self, duration=6000,
+            actions=[("打开输出目录", self._open_out)],
         )
-        open_btn = PushButton("打开输出目录", bar)
-        open_btn.clicked.connect(self._open_out)
-        bar.addWidget(open_btn)
 
     def _notify_failure(self, reason: str) -> None:
         """失败提示条：常驻到用户关掉（duration=-1），因为失败往往需要立刻处理。
 
         失败时也带「打开输出目录」：输出目录里通常已有半成品与日志，用户要进去看。
         """
-        bar = InfoBar.error(
+        NoticeBar.error(
             "导出失败",
             reason,
-            parent=self,
-            position=InfoBarPosition.TOP,
-            duration=-1,
-            isClosable=True,
+            parent=self, duration=-1,
+            actions=[("打开输出目录", self._open_out)],
         )
-        open_btn = PushButton("打开输出目录", bar)
-        open_btn.clicked.connect(self._open_out)
-        bar.addWidget(open_btn)
 
     def _notify_stopped(self) -> None:
         """中断提示条：warning 而非 error（用户主动的操作不是故障），自动消失。
@@ -711,17 +696,12 @@ class MainWindow(FluentWindowBase):
         与失败条一样带「打开输出目录」：输出目录里通常已有半成品，
         用户往往要确认一下断在哪、拿到了什么。
         """
-        bar = InfoBar.warning(
+        NoticeBar.warning(
             "已中断导出",
             "本次导出已停止，没有做断点续传；重新导出会走增量，已下载的资产会复用",
-            parent=self,
-            position=InfoBarPosition.TOP,
-            duration=6000,
-            isClosable=True,
+            parent=self, duration=6000,
+            actions=[("打开输出目录", self._open_out)],
         )
-        open_btn = PushButton("打开输出目录", bar)
-        open_btn.clicked.connect(self._open_out)
-        bar.addWidget(open_btn)
 
     # ---------- 参数 / 导出 ----------
     def _collect_args(self):
@@ -1038,14 +1018,14 @@ class MainWindow(FluentWindowBase):
         self._append_log("已请求中断，正在放弃当前步骤…")
 
     def _notify_check_done(self) -> None:
-        """检查完成提示条：**浮动 InfoBar**（位置与形式同导出的完成/失败提示）。
+        """检查完成提示条：**与导出完成/失败/中断同一条卡片**（`NoticeBar`）。
 
         文案不在界面里另拼一份：`fullcheck.brief()` 是唯一来源（写进报告存档的
         也是它），界面只按 `level` 选颜色。
 
-        用 `WrappedInfoBar` 而不是原版 `InfoBar`：原版的换行按「字符数」估算，
-        混合中英文时必定低估，会折成一条比窗口还宽的长行（窄窗口尤其明显）。
-        子类只覆盖折行算法，位置 / 外观 / 动画 / 按钮全沿用原版。
+        统一后的口径：顶部提示一律走 `NoticeBar.show()`（自绘卡片、逐像素折行、
+        顶部居中堆叠），**不要再直接用 qfluentwidgets 的 `InfoBar`** —— 它按
+        「字符数」估宽，中英混排必定低估，长句会折成比窗口还宽的一条。
 
         颜色语义（别混，否则用户会把「不知道」当成「有问题」）：
         - warn（有漏）→ 黄，两句话：漏了什么 / 建议把什么设到多少；
@@ -1059,25 +1039,15 @@ class MainWindow(FluentWindowBase):
         level = brief.get("level") or "info"
         text = "\n".join(lines)
 
-        if level == "warn":
-            bar = WrappedInfoBar.warning(
-                "检查完成 · 镜像不完整", text, parent=self,
-                position=InfoBarPosition.TOP, duration=-1, isClosable=True)
-        elif level == "success":
-            bar = WrappedInfoBar.success(
-                "检查完成 · 镜像完整", text, parent=self,
-                position=InfoBarPosition.TOP, duration=6000, isClosable=True)
-        else:
-            bar = WrappedInfoBar.info(
-                "检查完成 · 部分无法判断", text, parent=self,
-                position=InfoBarPosition.TOP, duration=8000, isClosable=True)
+        title = {"warn": "检查完成 · 镜像不完整",
+                 "success": "检查完成 · 镜像完整"}.get(level, "检查完成 · 部分无法判断")
+        # 有漏时必须常驻（duration=-1）：那两句话就是用户下一步要做的动作
+        duration = -1 if level == "warn" else (6000 if level == "success" else 8000)
+        NoticeBar.show(level, title, text, parent=self, duration=duration,
+                       actions=[("打开报告", self._open_check_report)])
 
         # 状态栏只放第一句（第二句在提示条与日志里，状态栏放两行会被挤掉）
         self.page.status_label.setText(f"检查完成 · {lines[0]}")
-
-        open_btn = PushButton("打开报告", bar)
-        open_btn.clicked.connect(self._open_check_report)
-        bar.addWidget(open_btn)
 
     # ---------- 对话框 ----------
     def _ask_text(self, title: str, label: str, text: str = "", placeholder: str = "") -> str | None:

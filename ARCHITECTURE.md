@@ -433,7 +433,7 @@ GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls
     上层 `except` 分支无需改动。**新增网络调用必须同样走这一层**。
   - 取舍：放弃的是**客户端等待**，发出去的请求收不回来，GitHub 照样处理、照样扣配额。
   - 三选一终止行：`__DONE__` / `__STOPPED__` / `__FAIL__`。三者恢复**同一组**控件；
-    中断走 `__STOPPED__`，不写组合快照、不参与失败摘要、不触发完成提示，提示用 `InfoBar.warning`。
+    中断走 `__STOPPED__`，不写组合快照、不参与失败摘要、不触发完成提示，提示用 `NoticeBar.warning`。
     工作线程里的 `except ExportCancelled` 必须排在 `except BaseException` **之前**。
   - **静默区**：`cancel_blocked()` 覆盖「写出数据 + `manifest.json` + 总览登记」，期间的中断被
     忽略（否则会留下「部分 js 是新的、部分还是旧的」混合包）。整段只有几秒。
@@ -477,9 +477,23 @@ GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls
     否则深色底上会留着浅色系颜色。手动切换走 `_toggle_theme`，系统切换走 `qconfig.themeChangedFinished`。
   - `LogPanel._trim()` 截掉头部 1000 行时必须**同步平移 `_spans`**，否则重刷颜色会错位到别的行。
   - `__FAIL__` 时用 `gui_core.summarize_failure()` 从**本轮**日志里挑一句摘要（优先 `[错误]` 行，
-    其次任意 error 级行，兜底最后一条），放进状态栏 + 常驻 `InfoBar.error`（`duration=-1`，
-    失败往往要立刻处理）；`__DONE__` 用 `InfoBar.success`（6s）并附「打开输出目录」按钮。
+    其次任意 error 级行，兜底最后一条），放进状态栏 + 常驻 `NoticeBar.error`（`duration=-1`，
+    失败往往要立刻处理）；`__DONE__` 用 `NoticeBar.success`（6s）并附「打开输出目录」按钮。
     `self._run_log` 每轮 `_start()` 重置，避免上一轮的错误被当成本轮原因。
+- **顶部提示条（`ui/widgets.NoticeBar`）**：全项目只有这一种观感。
+  - 入口是 `NoticeBar.success/warning/error/info(标题, 正文, parent=…, duration=…, actions=[(文字, 槽), …])`，
+    内部固定 `InfoBarPosition.TOP`（顶部居中、逐条向下堆叠）；`duration=-1` = 常驻到用户手动关掉。
+  - **禁止**在 `ui/` 里再直接调 qfluentwidgets 的 `InfoBar.info/success/warning/error`：它用
+    `chars = 宽/10` 猜字符数再 `TextWrap.wrap`，中英混排必定低估，长句会折成比窗口还宽的一条
+    （`tests/test_notice_bar.py::test_window_only_uses_notice_bar` 守着）。
+  - 卡片尺寸**自己算**（`_measure()`：内容自然宽与 `父宽 - 76` 取小，正文按 `QFontMetrics` 逐像素折行），
+    随后 `setFixedSize`。因此**位置必须在尺寸变化后重算**：`InfoBarManager.add()` 只在 `show()`
+    那一刻定位一次，而卡片要等按钮挂上才知道最终宽度 —— `_apply_shape()` 末尾的 `_reposition()`
+    补这一步。删掉它会退回「按 21px 宽度居中、卡片却 594px」的老 bug（913 宽窗口右侧溢出 127px）。
+  - 操作按钮必须在 `show()` **之前**建好（`NoticeBar.show` 里先 `addWidget` 再 `show`），否则卡片
+    先窄后宽、位置停在旧宽度；`addWidget` 自己托管按钮，不走父类的 `widgetLayout`。
+  - 父类 `_adjustText()`（`TextWrap` + `adjustSize`）已被覆盖：空布局的 `sizeHint` 是 21×2，
+    放任它会把这套自绘卡片收回去，连不挂按钮的提示都只剩 21px 宽。
 - **键盘与无障碍（PR3）**：
   - Tab 顺序在 `ExportPage._setup_tab_order()` 里**显式**设置：Qt 默认按**控件创建顺序**走焦点链，
     而本页面为排版方便先建表单再建底部操作栏，导致 Tab 会先跳到日志框再跳回按钮。

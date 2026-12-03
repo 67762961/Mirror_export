@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import (QAbstractAnimation, QPointF, QRectF, Qt, QTimer,
+                          pyqtSignal)
 from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                          QPainterPath, QPen, QTextCharFormat, QTextCursor)
 from PyQt6.QtWidgets import QHBoxLayout, QLayout, QSizePolicy, QVBoxLayout, QWidget
@@ -13,6 +14,8 @@ from qfluentwidgets import (
     CheckBox,
     FluentIcon,
     InfoBar,
+    InfoBarIcon,
+    InfoBarManager,
     InfoBarPosition,
     LineEdit,
     MessageBoxBase,
@@ -552,6 +555,24 @@ class WrappedInfoBar(InfoBar):
         self.setMouseTracking(True)
         self._apply_shape()
 
+    # ------------------------------------------------------------ 尺寸/定位
+
+    def _adjustText(self) -> None:
+        """覆盖父类「按字符数估宽 + `adjustSize()`」那条路径。
+
+        父类在 `showEvent()` 里先调它、再交给 `InfoBarManager.add()` 定位。
+        原实现只做 label 的 `TextWrap.wrap(chars=宽/9~10)` 然后 `adjustSize()`：
+        对本类这种「控件全藏起来、整张卡片自绘」的实例，空布局的 sizeHint 是
+        21×2，`adjustSize()` 会把卡片**从正常宽度收回到 21px**（实测 594 → 21），
+        随后 manager 用这个 21px 宽度算居中位置（`x=(913-21)//2=446`），等卡片
+        再撑回 594px 时右边就顶出窗口 127px —— 长文案右侧被裁、按钮点不到的根因。
+
+        构造期父类也会调一次，那一刻 `_action_buttons` 还不存在，直接跳过。
+        """
+        if not hasattr(self, "_action_buttons"):
+            return
+        self._apply_shape()
+
     # ---------------------------------------------------------------- 测宽
 
     def _text_fonts(self):
@@ -633,6 +654,33 @@ class WrappedInfoBar(InfoBar):
         self._font_body = f_b
         self.setFixedSize(w, h)
         self._layout_children()
+        # 宽度可能刚变过（初始 21 → 内容宽、或加了按钮），位置必须跟着重算
+        self._reposition()
+
+    def _reposition(self) -> None:
+        """按**当前尺寸**向 manager 重新要一次落点。
+
+        `InfoBarManager.add()` 只在 show 那一刻定位一次，之后除了父控件 Resize
+        不会再动。而卡片宽度是「先 21px（show 时）、后 594px（挂上按钮后）」两段
+        式长出来的，x 停在了按 21px 算的位置上。宽度一变就重算，才能保证居中。
+        """
+        parent = self.parent()
+        if parent is None or not self.isVisible():
+            return
+        try:
+            manager = InfoBarManager.make(self.position)
+        except ValueError:
+            return
+        # 还没进 manager 的清单（构造期/手动 new 未 show）时 _pos 会 KeyError
+        if self not in manager.infoBars.get(parent, []):
+            return
+        target = manager._pos(self)
+        ani = self.property("slideAni")
+        if isinstance(ani, QAbstractAnimation) and ani.state() == QAbstractAnimation.State.Running:
+            # 滑入动画还没跑完：改终点，别硬 move（会和动画打架）
+            ani.setEndValue(target)
+        else:
+            self.move(target)
 
     def _layout_children(self) -> None:
         """把关闭 × 与操作按钮摆到自绘坐标上（半宽/半高都是算出来的）。"""
@@ -777,6 +825,67 @@ class WrappedInfoBar(InfoBar):
                   isClosable, duration, position, parent)
         bar.show()
         return bar
+
+
+class NoticeBar:
+    """顶部提示条的唯一入口：导出完成/失败/中断、日志提示、检查结果都走这里。
+
+    统一前界面里有两种观感：qfluentwidgets 默认 `InfoBar`（整块语义色底、按
+    「字符数」猜折行，长句在窄窗口里必然溢出）与自绘 `WrappedInfoBar`（中性底
+    + 左侧语义色条、逐像素折行）。同一个窗口里两套样式，用户要求统一成方案 A，
+    即：**所有顶部提示都长成同一张卡片**。
+
+    约定（改这里前先读）：
+    - 位置一律顶部居中（`InfoBarPosition.TOP`），逐条向下堆叠，不提供参数；
+    - 文案固定「标题 + 正文」两句，正文可含换行（逐段保留）；
+    - `duration=-1` = 常驻到用户手动关掉（失败、检查有漏这类必须看到的）；
+    - 操作按钮在 `show()` **之前**建好并先量一次，卡片第一次定宽就含按钮，
+      避免「先窄后宽、位置停在旧宽度」那条老问题。
+    """
+
+    _ICONS = {
+        "success": InfoBarIcon.SUCCESS,
+        "warn": InfoBarIcon.WARNING,
+        "error": InfoBarIcon.ERROR,
+        "info": InfoBarIcon.INFORMATION,
+    }
+
+    @classmethod
+    def show(cls, level, title, content, parent=None, duration=6000,
+             actions=(), is_closable=True) -> WrappedInfoBar:
+        """弹一条提示，返回实例（需要手动 close 时用得上）。
+
+        `actions` 是 `[(按钮文字, 槽函数), ...]`，按顺序从左到右排。
+        """
+        bar = WrappedInfoBar(cls._ICONS.get(level, InfoBarIcon.INFORMATION),
+                             title, content, isClosable=is_closable,
+                             duration=duration, position=InfoBarPosition.TOP,
+                             parent=parent)
+        for text, slot in actions:
+            btn = PushButton(text, bar)
+            if slot is not None:
+                btn.clicked.connect(slot)
+            bar.addWidget(btn)
+        if actions:
+            bar._apply_shape()
+        bar.show()
+        return bar
+
+    @classmethod
+    def success(cls, title: str, content: str, **kw) -> WrappedInfoBar:
+        return cls.show("success", title, content, **kw)
+
+    @classmethod
+    def warning(cls, title: str, content: str, **kw) -> WrappedInfoBar:
+        return cls.show("warn", title, content, **kw)
+
+    @classmethod
+    def error(cls, title: str, content: str, **kw) -> WrappedInfoBar:
+        return cls.show("error", title, content, **kw)
+
+    @classmethod
+    def info(cls, title: str, content: str, **kw) -> WrappedInfoBar:
+        return cls.show("info", title, content, **kw)
 
 
 class NoticeCloseButton(QWidget):
