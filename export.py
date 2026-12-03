@@ -2443,31 +2443,31 @@ def export(args) -> Path:
         f"（总待补 {len(need_list)}，本轮上限 {diff_budget}）"
     )
 
-    def build_entry(c: dict, old: dict | None) -> dict:
-        nonlocal n_c_fetch, n_c_nodiff, n_c_reuse
+    def build_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: bool) -> dict:
+        """按「抓取结果」组装一条 commit 条目。
+
+        `fetched_payload` 为 `None` 表示本轮没抓到（跳过 / 失败 / 超预算）——
+        与「抓到了但结果为空」必须区分，这是 `files` 键存在与否的判据。
+
+        并发改造：原实现直接在这里发请求并自增 `n_c_fetch`，开了并发后
+        计数器有竞态（预算会超发）、`commits` 顺序也会乱。现在把「发请求」
+        提到外面并行做，这里只做纯组装（无 IO、无共享状态）。
+        """
         sha = c.get("sha")
-        if old is not None and not commit_needs_diff(old):
-            n_c_reuse += 1
+        # 命中缓存且不需要补 diff → **原样返回旧对象**。
+        # 这一条必须保留旧语义：重建会走 map_commit()，而它把 files 默认成 []，
+        # 会让「有 diff 但文件列表恰好为空」的条目被改写成「没抓过」。
+        if not needs_fetch and old is not None and not commit_needs_diff(old):
             return old
         files = []
         stats = {}
-        fetched = False
-        if (not args.skip_details) and sha and n_c_fetch < diff_budget:
-            try:
-                raw, _ = http_get(f"{API}/repos/{repo}/commits/{sha}", token)
-                files = [map_file(f) for f in (raw.get("files") or [])]
-                stats = raw.get("stats") or {}
-                n_c_fetch += 1
-                fetched = True
-            except Exception as e:
-                log(f"  [warn] commit {short_sha(sha)} files 失败: {e}")
-                n_c_nodiff += 1
-        else:
-            if not args.skip_details:
-                n_c_nodiff += 1
-            if old:
-                files = old.get("files") or []
-                stats = old.get("stats") or {}
+        fetched = fetched_payload is not None
+        if fetched:
+            files = [map_file(f) for f in (fetched_payload.get("files") or [])]
+            stats = fetched_payload.get("stats") or {}
+        elif old:
+            files = old.get("files") or []
+            stats = old.get("stats") or {}
         c2 = dict(c)
         c2["stats"] = stats
         entry = map_commit(c2, files if fetched else [])
@@ -2486,31 +2486,75 @@ def export(args) -> Path:
         return entry
 
     # 1) 处理本轮 API 窗口（新→旧）
-    # 进度以「本轮 API 窗口」为分母、已处理条数为分子；命中和无需 diff 的同样计入，
-    # 这样纯增量全命中缓存时进度条也会走完，而不是纹丝不动。
+    #
+    # 并发改造分三步，顺序不能颠倒（每步都有对应测试）：
+    #   a. **串行**去重 + 定预算：`diff_budget` 是按顺序消耗的，并发里自增会超发
+    #   b. **并行**抓 diff：只有拿到预算的那些才发请求
+    #   c. **串行**按原顺序组装：`commits` 的顺序必须与改前一致
     stage_begin("Commit diff", len(raw_commits))
     t_commit = make_throttle(1)
     seen2 = set()
-    n_commit_seen = 0   # 真正写入 commits 的条数（去重后）
-    n_commit_iter = 0   # 遍历到的原始条数（含重复/缺 sha），作为进度分子
+    # 窗口内去重后的条目，保持原顺序：[(c, old, 需要抓取?)]
+    window: list = []
+    n_c_fetch_planned = 0
     for c in raw_commits:
-        n_commit_iter += 1
-        check_cancel()   # 必须在进度上报与所有 continue 之前
-        # 上报点必须在任何 continue 之前，且分子用「遍历条数」：
-        # 分子若用去重后的条数，遇到重复 sha / 缺 sha 时永远小于分母，进度到不了 100%。
-        if t_commit("Commit diff", n_commit_iter, len(raw_commits)):
-            sha0 = c.get("sha") or ""
-            msg0 = ((c.get("commit") or {}).get("message") or "").split("\n")[0]
-            progress("Commit diff", n_commit_iter, len(raw_commits), f"{short_sha(sha0)} {msg0[:48]}")
         sha = c.get("sha")
         if not sha or sha in seen2:
             continue
         seen2.add(sha)
         old = prev_commits.get(sha) if incremental else None
-        commits.append(build_entry(c, old))
+        if old is not None and not commit_needs_diff(old):
+            window.append((c, old, False))     # 命中缓存，无需请求
+            continue
+        if (not args.skip_details) and sha and n_c_fetch_planned < diff_budget:
+            n_c_fetch_planned += 1              # 串行定预算，并发时不会超发
+            window.append((c, old, True))
+        else:
+            window.append((c, old, False))
+    n_c_nodiff = sum(1 for _c, _o, need in window if not need)
+
+    # b. 并行抓 diff（只有 need=True 的才进任务列表）
+    fetch_targets = [c for c, _o, need in window if need]
+    fetch_results: dict = {}
+    if fetch_targets:
+        def _fetch_commit_diff(c):
+            sha = c.get("sha")
+            raw, _ = http_get(f"{API}/repos/{repo}/commits/{sha}", token)
+            return sha, raw
+
+        def _on_fetched(_idx, c, result):
+            if result is not None:
+                fetch_results[result[0]] = result[1]
+            else:
+                log(f"  [warn] commit {short_sha(c.get('sha'))} files 失败（已跳过）")
+
+        parallel_map(
+            _fetch_commit_diff,
+            fetch_targets,
+            what="commit diff",
+            on_done=_on_fetched,
+        )
+    n_c_fetch = len(fetch_results)
+
+    # c. 串行组装，顺序与改前一致
+    n_commit_iter = 0
+    n_commit_seen = 0
+    for c, old, need in window:
+        n_commit_iter += 1
+        sha = c.get("sha")
+        # 上报点在任何 continue 之前；分子用「已处理条数」而不是「成功条数」，
+        # 否则失败/命中缓存的条目会让进度永远到不了 100%。
+        if t_commit("Commit diff", n_commit_iter, len(window)):
+            msg0 = ((c.get("commit") or {}).get("message") or "").split("\n")[0]
+            progress("Commit diff", n_commit_iter, len(window),
+                     f"{short_sha(sha)} {msg0[:48]}")
+        commits.append(build_entry(
+            c, old, fetch_results.get(sha) if need else None, need))
         n_commit_seen += 1
+    n_c_reuse = sum(1 for _c, o, need in window
+                    if not need and o is not None and not commit_needs_diff(o))
     # 极端情况：窗口为空但本轮确实执行了该阶段，补一条 100% 让进度条到位
-    if not raw_commits:
+    if not window:
         progress("Commit diff", 0, 0, "无新 commit")
 
     # 2) 合并历史缓存：不在本轮窗口里的一律保留（无限累积）
