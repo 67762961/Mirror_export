@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
+    from PyQt6.QtCore import QAbstractAnimation
     from PyQt6.QtWidgets import QApplication, QWidget
     from PyQt6.QtGui import QFont, QFontDatabase
     _UI_AVAILABLE = True
@@ -72,9 +73,18 @@ class WrappedInfoBarTest(unittest.TestCase):
         for _ in range(6):
             self.app.processEvents()
         bar._apply_shape()
+        self._settle(bar)
+        return parent, bar
+
+    def _settle(self, bar):
+        """把滑入动画推到终点：位置改动写的是动画 endValue，不推进时间看不到结果。"""
         for _ in range(4):
             self.app.processEvents()
-        return parent, bar
+        ani = bar.property("slideAni")
+        if ani is not None and ani.state() == QAbstractAnimation.State.Running:
+            ani.setCurrentTime(ani.duration())
+        for _ in range(4):
+            self.app.processEvents()
 
     # ---------------------------------------------------------------- 基本
 
@@ -197,6 +207,61 @@ class WrappedInfoBarTest(unittest.TestCase):
                          "三种结论的颜色撞了")
 
     # ---------------------------------------------------------------- 回归
+
+    # ------------------------------------------------------------ 位置
+
+    def test_card_centered_in_parent(self):
+        """卡片必须横向居中：x 与 `(父宽 - 卡片宽)//2` 相差不超过 1px。
+
+        历史 bug（issue #30 后续）：`InfoBarManager.add()` 定位那一刻卡片还只有
+        21px 宽（父类 `_adjustText` 里的 `adjustSize()` 把自绘卡片收回了空布局
+        sizeHint），x 按 21px 算成 446；卡片随后撑到 594px，右侧顶出窗口 127px。
+        「宽度不超父宽」的老断言拦不住它——溢出的是 `x + width`。
+        """
+        for w in WIDTHS:
+            parent, bar = self._make(w)
+            try:
+                expect = (parent.width() - bar.width()) // 2
+                self.assertAlmostEqual(
+                    bar.x(), expect, delta=1,
+                    msg=f"父宽 {w}: 卡片 x={bar.x()}，居中应是 {expect}"
+                        f"（宽 {bar.width()}）",
+                )
+            finally:
+                bar.close()
+                parent.close()
+
+    def test_card_not_hanging_off_right_edge(self):
+        """`x + 宽` 不能越过父控件右边界，否则按钮落在窗口外、点不到。"""
+        for w in WIDTHS:
+            parent, bar = self._make(w)
+            try:
+                self.assertLessEqual(
+                    bar.x() + bar.width(), parent.width(),
+                    f"父宽 {w}: 卡片右边 {bar.x() + bar.width()} 越过父宽 "
+                    f"{parent.width()}，超出 {bar.x() + bar.width() - parent.width()}px",
+                )
+            finally:
+                bar.close()
+                parent.close()
+
+    def test_no_button_does_not_collapse(self):
+        """不挂操作按钮的提示条也要按内容定宽（曾塌成 21px，几乎看不见）。
+
+        根因同上：父类 `_adjustText()` 的 `adjustSize()` 在空布局上返回 21×2。
+        这类提示条（日志已复制、日志为空）没有按钮，以前全靠 `addWidget` 的
+        定时重排才长回来。
+        """
+        parent, bar = self._make(913, with_button=False)
+        try:
+            self.assertGreater(bar.width(), 200,
+                               f"卡片只有 {bar.width()}px 宽，说明又被 adjustSize 收回去了")
+            expect = (parent.width() - bar.width()) // 2
+            self.assertAlmostEqual(bar.x(), expect, delta=1,
+                                   msg=f"无按钮卡片 x={bar.x()}，居中应是 {expect}")
+        finally:
+            bar.close()
+            parent.close()
 
     def test_initial_matches_after_resize(self):
         """初始状态必须与「拖动窗口后」完全一致（用户反馈的原始问题）。
