@@ -314,6 +314,117 @@ class WrappedInfoBarTest(unittest.TestCase):
             parent.close()
 
 
+class NoticeBarTest(unittest.TestCase):
+    """顶部提示条统一口径：界面只经 `NoticeBar` 弹提示，观感只有一种。"""
+
+    app = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not _UI_AVAILABLE:
+            raise unittest.SkipTest("没有 PyQt6，跳过界面用例")
+        cls.app = QApplication.instance() or QApplication([])
+        for f in (r"C:/Windows/Fonts/msyh.ttc", r"C:/Windows/Fonts/simhei.ttf"):
+            if os.path.exists(f):
+                QFontDatabase.addApplicationFont(f)
+        cls.app.setFont(QFont("Microsoft YaHei UI", 9))
+
+    def _parent(self, width=913):
+        parent = QWidget()
+        parent.resize(width, 760)
+        parent.show()
+        self.app.processEvents()
+        return parent
+
+    def _settle(self, bar):
+        for _ in range(4):
+            self.app.processEvents()
+        ani = bar.property("slideAni")
+        if ani is not None and ani.state() == QAbstractAnimation.State.Running:
+            ani.setCurrentTime(ani.duration())
+        for _ in range(4):
+            self.app.processEvents()
+
+    def test_all_levels_share_one_look(self):
+        """四种语义的卡片尺寸必须完全一致（只有颜色/图标不同）。
+
+        统一前：导出的完成/失败/中断走 qfluentwidgets 默认 `InfoBar`（整块染色），
+        检查结果走自绘卡片，同一个窗口两种观感 —— 用户要求统一成方案 A。
+        """
+        from ui.widgets import NoticeBar
+
+        parent = self._parent()
+        sizes = {}
+        try:
+            for level in ("success", "warn", "error", "info"):
+                bar = NoticeBar.show(level, "标题一句话",
+                                     "正文也一句话，长度相同，方便比尺寸。",
+                                     parent=parent, duration=-1)
+                self._settle(bar)
+                sizes[level] = (bar.width(), bar.height())
+                bar.close()
+                self.app.processEvents()
+        finally:
+            parent.close()
+        self.assertEqual(len(set(sizes.values())), 1,
+                         f"四种语义的卡片尺寸不一致：{sizes}")
+
+    def test_action_button_inside_card_and_centered(self):
+        """带按钮的提示条：按钮要在卡片内、卡片要居中（老 bug 是右边越界）。"""
+        from ui.widgets import NoticeBar
+
+        parent = self._parent()
+        try:
+            bar = NoticeBar.show(
+                "warn", "导出失败",
+                "原因：IncompleteRead(725407 bytes read, 58291 more expected)",
+                parent=parent, duration=-1,
+                actions=[("打开输出目录", None)],
+            )
+            self._settle(bar)
+            self.assertEqual(len(bar._action_buttons), 1)
+            btn = bar._action_buttons[0]
+            self.assertTrue(btn.isVisible(), "按钮没显示")
+            self.assertLessEqual(btn.x() + btn.width(), bar.width(),
+                                 "按钮超出卡片右边界")
+            self.assertLessEqual(bar.x() + bar.width(), parent.width(),
+                                 f"卡片右边 {bar.x() + bar.width()} 越过父宽 {parent.width()}")
+            self.assertAlmostEqual(bar.x(), (parent.width() - bar.width()) // 2,
+                                   delta=1, msg="卡片没有居中")
+            bar.close()
+        finally:
+            parent.close()
+
+    def test_action_slot_is_wired(self):
+        """`actions` 里的槽函数要真的挂上（完成/失败条的「打开输出目录」靠它）。"""
+        from ui.widgets import NoticeBar
+
+        parent = self._parent()
+        hits = []
+        try:
+            bar = NoticeBar.show("success", "导出完成", "可以拷进内网了",
+                                 parent=parent, duration=-1,
+                                 actions=[("打开输出目录", lambda: hits.append(1))])
+            self._settle(bar)
+            bar._action_buttons[0].click()
+            self.app.processEvents()
+            self.assertEqual(hits, [1], "按钮点击没有触发槽函数")
+            bar.close()
+        finally:
+            parent.close()
+
+    def test_window_only_uses_notice_bar(self):
+        """`ui/window.py` 不许再直接调 qfluentwidgets 的 `InfoBar` 类方法。
+
+        这条是「统一」的守卫：漏一处就又是一种观感，而且只有截图才看得出来。
+        """
+        src = (ROOT / "ui" / "window.py").read_text(encoding="utf-8")
+        for forbidden in ("InfoBar.info(", "InfoBar.success(", "InfoBar.error(",
+                          "InfoBar.warning(", "WrappedInfoBar.", "WrappedInfoBar("):
+            self.assertNotIn(forbidden, src,
+                             f"ui/window.py 仍在用 {forbidden} —— 顶部提示必须走 NoticeBar")
+
+
 class CheckNoticeLogColorTest(unittest.TestCase):
     """检查总结行在日志里必须带颜色标记（黄 / 绿 / 蓝）。"""
 
