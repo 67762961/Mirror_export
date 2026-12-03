@@ -288,6 +288,7 @@ class OfflineItemsTest(unittest.TestCase):
         )
         items = fc.offline_items(facts)
         self.assertEqual(items["pr_details"]["status"], fc.ST_SKIPPED)
+        self.assertEqual(items["pr_comments"]["status"], fc.ST_SKIPPED)
         self.assertEqual(items["issue_comments"]["status"], fc.ST_SKIPPED)
         self.assertEqual(items["commit_diffs"]["status"], fc.ST_SKIPPED)
 
@@ -302,6 +303,84 @@ class OfflineItemsTest(unittest.TestCase):
         # 没有 prs/issues 时这几项自然是 complete（0 条没有空洞）
         self.assertEqual(items["pr_details"]["status"], fc.ST_COMPLETE)
         self.assertEqual(items["issue_comments"]["status"], fc.ST_COMPLETE)
+
+    def test_issue_comments_without_marker_but_zero_count_is_complete(self):
+        """老包的无评论 Issue 没有 comments_fetched 标记，但上游评论数是 0 —— 不是洞。
+
+        这是用户反复看到「Issue 评论没抓到」的直接原因：标记是后加的，
+        历史条目天生没有；/issues 的 comments=0 是权威值，说明本来就没评论。
+        """
+        facts = self._facts(
+            meta=_meta(options={"skip_details": False}),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            issues=[{"number": 44, "comments": 0, "issue_comments": []}],   # 无标记
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["issue_comments"]["status"], fc.ST_COMPLETE)
+        self.assertEqual(items["issue_comments"]["missing"], [])
+
+    def test_issue_comments_known_count_but_no_body_is_incomplete(self):
+        """上游说有评论、本地一条内容都没有 → 确凿空洞。"""
+        facts = self._facts(
+            meta=_meta(options={"skip_details": False}),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            issues=[{"number": 7, "comments": 3, "issue_comments": []}],     # 无标记
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["issue_comments"]["status"], fc.ST_INCOMPLETE)
+        self.assertEqual(items["issue_comments"]["missing"], ["7"])
+
+    def test_pr_comments_unknown_for_old_package(self):
+        """旧包从不抓 PR 评论，也没标记 —— 只能 unknown，不许说完整，也不许说不完整。"""
+        facts = self._facts(
+            meta=_meta(options={"skip_details": False}),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 1, "files_fetched": True, "files": [{}]}],      # 无新键
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["pr_comments"]["status"], fc.ST_UNKNOWN)
+        self.assertTrue(items["pr_comments"]["hint"])
+
+    def test_legacy_fake_pr_marker_is_ignored(self):
+        """旧包 PR 的 comments_fetched 是假 true，认它会把「没抓过」判成完整。
+
+        这是本 PR 最容易踩回来的一处：PR 侧只看 pr_comments_fetched。
+        """
+        facts = self._facts(
+            meta=_meta(options={"skip_details": False}),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 1, "files_fetched": True, "files": [{}],
+                  "comments_fetched": True, "issue_comments": []}],        # 只有旧键
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["pr_comments"]["status"], fc.ST_UNKNOWN)
+
+    def test_pr_comments_hole_when_count_positive(self):
+        facts = self._facts(
+            meta=_meta(options={"skip_details": False}),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 5, "files_fetched": True, "files": [{}],
+                  "comments": 2, "issue_comments": []}],                   # 有评论却没内容
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["pr_comments"]["status"], fc.ST_INCOMPLETE)
+        self.assertEqual(items["pr_comments"]["missing"], ["5"])
+
+    def test_pr_comments_complete_with_new_marker(self):
+        facts = self._facts(
+            meta=_meta(options={"skip_details": False}),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 5, "files_fetched": True, "files": [{}],
+                  "pr_comments_fetched": True, "issue_comments": []}],
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["pr_comments"]["status"], fc.ST_COMPLETE)
 
     def test_files_missing_text_is_incomplete(self):
         tree = [

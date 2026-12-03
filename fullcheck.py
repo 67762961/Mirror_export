@@ -41,7 +41,7 @@ ST_SKIPPED = "skipped"
 # 报告里的固定条目（顺序即展示顺序）
 ITEM_ORDER = [
     "commits", "prs", "issues", "tags", "releases", "branches",
-    "pr_details", "issue_comments", "commit_diffs",
+    "pr_details", "pr_comments", "issue_comments", "commit_diffs",
     "files", "images", "body_images",
 ]
 
@@ -53,6 +53,7 @@ ITEM_LABELS = {
     "releases": ("Release", "个"),
     "branches": ("分支", "个"),
     "pr_details": ("PR 详情", "个"),
+    "pr_comments": ("PR 评论", "个"),
     "issue_comments": ("Issue 评论", "个"),
     "commit_diffs": ("Commit diff", "条"),
     "files": ("文件", "项"),
@@ -339,18 +340,86 @@ def offline_items(facts: dict) -> dict:
             missing=[str(n) for n in holes],
         )
 
+    # -- PR 对话评论 --
+    # **只认新键 pr_comments_fetched，绝不认旧的 comments_fetched**：
+    # 旧实现（/pulls 列表没有 comments 字段 → 闸门恒假）给所有 PR 写过
+    # 假的 comments_fetched=true，认它等于把「一条都没抓过」判成完整。
+    if skip_details:
+        items["pr_comments"] = _item("pr_comments", local=len(prs), status=ST_SKIPPED,
+                                     reason="导出时用了 --skip-details，本轮本就不抓 PR 评论")
+    else:
+        def _pc_confirmed(p: dict) -> bool:
+            return bool(p.get("pr_comments_fetched") or p.get("issue_comments"))
+
+        pholes = []
+        unconfirmed = []
+        for p in prs:
+            if not isinstance(p, dict) or _pc_confirmed(p):
+                continue
+            if (p.get("comments") or 0) > 0:
+                pholes.append(p.get("number"))
+            else:
+                unconfirmed.append(p.get("number"))
+
+        if pholes:
+            items["pr_comments"] = _item(
+                "pr_comments", local=len(prs) - len(pholes), status=ST_INCOMPLETE,
+                reason=f"{len(pholes)} 个 PR 的对话评论没抓到，再导出一轮会补",
+                missing=[str(n) for n in pholes],
+                hint="再导出一轮即可；增量不会重下已有内容",
+            )
+        elif unconfirmed:
+            # 旧版导出从不抓 PR 评论，旧包既没内容也没标记 ——
+            # 说「完整」等于把已知缺陷洗白，说「不完整」又没有洞的确凿证据，
+            # 只能 unknown（四态纪律：不许把「不知道」说成「不完整」）。
+            items["pr_comments"] = _item(
+                "pr_comments", local=len(prs) - len(unconfirmed), status=ST_UNKNOWN,
+                reason=(f"{len(unconfirmed)} 个 PR 没有 PR 评论成功标记"
+                        "（旧版导出从不抓取 PR 对话评论），无法判断"),
+                hint="再导出一轮会补齐 PR 评论并写入 pr_comments_fetched 标记",
+            )
+        else:
+            items["pr_comments"] = _item(
+                "pr_comments", local=len(prs), status=ST_COMPLETE,
+                reason="全部 PR 的对话评论都已确认",
+            )
+
     issues = data.get("issues") or []
     if skip_details:
         items["issue_comments"] = _item("issue_comments", local=len(issues), status=ST_SKIPPED,
                                         reason="导出时用了 --skip-details，本轮本就不抓评论")
     else:
-        iholes = [i.get("number") for i in issues if isinstance(i, dict)
-                  and not i.get("comments_fetched") and not i.get("issue_comments")]
+        # 与导出侧的复用判据**同一口径**：有成功标记，或确实存下了非空评论。
+        #
+        # 关键：`/issues` 列表项的 comments 是**权威值**，0 就确定「本来没有评论」，
+        # 此时哪怕没有 comments_fetched 标记也**不是洞** —— 老包（该标记是后加的）
+        # 里的无评论条目天生没有标记，把它们判成不完整会让检查按钮从此不被信任。
+        # 只有「上游说有评论、本地却一条内容都没有」才是确凿空洞。
+        def _confirmed(it: dict) -> bool:
+            return bool(it.get("comments_fetched") or it.get("issue_comments"))
+
+        iholes = []
+        unmarked = []
+        for it in issues:
+            if not isinstance(it, dict) or _confirmed(it):
+                continue
+            if (it.get("comments") or 0) > 0:
+                iholes.append(it.get("number"))
+            else:
+                unmarked.append(it.get("number"))
+
+        if iholes:
+            reason = f"{len(iholes)} 个 Issue 有评论但没抓到（comments_fetched=false）"
+        elif unmarked:
+            # 说清「为什么没标记也算完整」，否则用户看到 missing=0 却reason 空会疑惑
+            reason = (f"全部 Issue 的评论都已确认（其中 {len(unmarked)} 条没有成功标记，"
+                      "但上游评论数为 0，无需抓取）")
+        else:
+            reason = "全部 Issue 的评论都已确认"
         items["issue_comments"] = _item(
             "issue_comments", local=len(issues) - len(iholes),
             status=ST_INCOMPLETE if iholes else ST_COMPLETE,
-            reason=(f"{len(iholes)} 个 Issue 的评论没抓到（comments_fetched=false）"
-                    if iholes else "全部 Issue 的评论都已确认"),
+            reason=reason,
             missing=[str(n) for n in iholes],
         )
 
@@ -869,7 +938,11 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
 
 # ---------------------------------------------------------------- 汇总与报告
 
-SCHEMA_VERSION = 1
+# 报告 schema 版本。变更记录：
+#   1 → 最初版本（12 个条目）
+#   2 → 新增 `pr_comments` 条目（PR 对话评论），共 13 个条目。
+#       外部工具若按 v1 解析 items 列表，见到不认识的 key 应当忽略而不是报错。
+SCHEMA_VERSION = 2
 # 报告统一放进包里的 log/ 子目录：包根只留 index.html / css / js / data / assets，
 # 用户拷包或做目录对照时不会被两个报告文件干扰。log/ 与 data/ 一样是「不进查看器」
 # 的旁路目录，`copy_viewer()` 与 `manifest.json` 都不会碰它。

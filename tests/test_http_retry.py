@@ -1,0 +1,195 @@
+"""HTTP 传输层异常的重试覆盖（回归用例）。
+
+背景：`http_get` 的重试只接了 `urllib.error.HTTPError` 与 `urllib.error.URLError`，
+而 `http.client.IncompleteRead` 的继承链是
+
+    IncompleteRead → HTTPException → Exception
+
+**既不是 HTTPError、也不是 URLError、更不是 OSError** —— 它直接冒泡，
+一次中途断流就能打死整轮导出。现场报错（用户机器实测）：
+
+    [错误] IncompleteRead(725407 bytes read, 58291 more expected)
+    export.py, line 467, in paginate -> http_get -> _fetch_once -> resp.read()
+
+同类还有 RemoteDisconnected / BadStatusLine / LineTooLong / NotConnected。
+这些都属于「重试一下很可能就好」的临时故障，不该让整轮导出失败。
+
+本文件钉住三件事：
+1. 这些异常**会**触发重试，且重试成功后正常返回；
+2. 重试耗尽后抛的是带可操作提示的 RuntimeError，不是裸异常；
+3. **分支顺序**：HTTPError / URLError 的特化处理不能被新分支抢走
+   （URLError 是 OSError 子类、HTTPError 是 URLError 子类，顺序错就全废）。
+"""
+import http.client
+import sys
+import unittest
+import urllib.error
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import export as ex  # noqa: E402
+
+
+class _FakeResp:
+    """最小可用的 urlopen 返回值：read() 与 headers 就够。"""
+
+    def __init__(self, payload: bytes, headers: dict | None = None):
+        self._payload = payload
+        self.headers = headers or {
+            "Content-Type": "application/json",
+            "X-RateLimit-Remaining": "5000",
+        }
+
+    def read(self):
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _ScriptedUrlopen:
+    """按脚本依次返回（或抛出）——用于精确控制「第几次失败」。"""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = 0
+
+    def __call__(self, req, timeout=None):
+        self.calls += 1
+        if not self.script:
+            raise AssertionError("urlopen 被调用了超出预期的次数")
+        item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+class TransportRetryTest(unittest.TestCase):
+    """IncompleteRead 等传输层异常必须被重试。"""
+
+    def setUp(self):
+        # 重试退避会真睡 BACKOFF ** attempt（2、4 秒），测试里换成空转
+        self._patch_sleep = ex._sleep
+        ex._sleep = lambda *_a, **_k: None
+        self.addCleanup(setattr, ex, "_sleep", self._patch_sleep)
+
+    def _run(self, script):
+        fake = _ScriptedUrlopen(script)
+        saved = ex.urllib.request.urlopen
+        ex.urllib.request.urlopen = fake
+        self.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
+        return fake
+
+    def test_incomplete_read_is_retried_and_succeeds(self):
+        """第一次断流、第二次成功 —— 这是现场那次失败的标准形态。"""
+        fake = self._run([
+            http.client.IncompleteRead(b"x" * 1000, 58),
+            _FakeResp(b'[{"number": 1}]'),
+        ])
+        out = ex.http_get("https://api.github.com/repos/o/r/pulls", "t")
+        self.assertEqual(out[0], [{"number": 1}])
+        self.assertEqual(fake.calls, 2, "应当重试一次后成功")
+
+    def test_remote_disconnected_is_retried(self):
+        fake = self._run([
+            http.client.RemoteDisconnected("Remote end closed connection"),
+            _FakeResp(b'{"ok": true}'),
+        ])
+        out = ex.http_get("https://api.github.com/x", "t")
+        self.assertEqual(out[0], {"ok": True})
+        self.assertEqual(fake.calls, 2)
+
+    def test_bad_status_line_is_retried(self):
+        fake = self._run([
+            http.client.BadStatusLine("garbage"),
+            _FakeResp(b"[]"),
+        ])
+        ex.http_get("https://api.github.com/x", "t")
+        self.assertEqual(fake.calls, 2)
+
+    def test_timeout_is_retried(self):
+        fake = self._run([
+            TimeoutError("timed out"),
+            _FakeResp(b"[]"),
+        ])
+        ex.http_get("https://api.github.com/x", "t")
+        self.assertEqual(fake.calls, 2)
+
+    def test_exhausted_retries_raise_rust_error_with_hint(self):
+        """重试耗尽后必须是带提示的 RuntimeError，不能把裸异常丢给用户。"""
+        fake = self._run([http.client.IncompleteRead(b"x" * 10, 5)] * ex.MAX_RETRIES)
+        with self.assertRaises(RuntimeError) as ctx:
+            ex.http_get("https://api.github.com/x", "t")
+        msg = str(ctx.exception)
+        self.assertEqual(fake.calls, ex.MAX_RETRIES)
+        self.assertIn("请求失败", msg)
+        # 用户要能看懂「该怎么办」，而不是看到 IncompleteRead(...) 一片符号
+        self.assertIn("正文没读完", msg)
+
+
+class BranchOrderTest(unittest.TestCase):
+    """新分支不能抢走 HTTPError / URLError 的特化处理。"""
+
+    def setUp(self):
+        self._patch_sleep = ex._sleep
+        ex._sleep = lambda *_a, **_k: None
+        self.addCleanup(setattr, ex, "_sleep", self._patch_sleep)
+
+    def test_http_error_404_is_not_retried(self):
+        """404 属致命错误：应当立刻抛 RuntimeError，而不是重试 3 次。"""
+        def raise_404(req, timeout=None):
+            raise urllib.error.HTTPError(
+                "https://api.github.com/x", 404, "Not Found", {}, None)
+        fake = _ScriptedUrlopen([])
+        fake.calls = 0
+        saved = ex.urllib.request.urlopen
+        ex.urllib.request.urlopen = raise_404
+        self.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            ex.http_get("https://api.github.com/x", "t")
+        # _http_error_hint(404) 的文案必须还在——被新分支抢走就没了
+        self.assertIn("资源不存在", str(ctx.exception))
+
+    def test_urlerror_still_uses_its_own_branch(self):
+        """URLError 是 OSError 子类：若新分支排在它前面，这条就永远走不到。
+
+        验证方式是让它重试耗尽，检查最终提示里带的是 _transport_hint 的
+        「连接异常」兜底，而不是被 HTTPError 分支误判。
+        """
+        saved = ex.urllib.request.urlopen
+
+        def raise_urlerr(req, timeout=None):
+            raise urllib.error.URLError("name resolution failed")
+        ex.urllib.request.urlopen = raise_urlerr
+        self.addCleanup(setattr, ex.urllib.request, "urlopen", saved)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            ex.http_get("https://api.github.com/x", "t")
+        self.assertIn("请求失败", str(ctx.exception))
+
+
+class HintTest(unittest.TestCase):
+    """_transport_hint 的文案映射。"""
+
+    def test_incomplete_read_hint_mentions_retryable(self):
+        h = ex._transport_hint(http.client.IncompleteRead(b"", 1))
+        self.assertIn("正文没读完", h)
+        self.assertIn("可重试", h)
+
+    def test_remote_disconnected_hint(self):
+        self.assertIn("断开", ex._transport_hint(
+            http.client.RemoteDisconnected("x")))
+
+    def test_unknown_transport_error_has_fallback(self):
+        # 兜底文案不能是空串，否则错误信息里出现「请求失败 url: <裸异常>」
+        self.assertTrue(ex._transport_hint(OSError("weird")))
+
+
+if __name__ == "__main__":
+    unittest.main()

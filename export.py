@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -58,7 +59,20 @@ SKIP_DIR_PREFIX = (".git/", "node_modules/", ".venv/", "__pycache__/")
 
 
 def log(msg: str) -> None:
-    print(msg, flush=True)
+    """把一行输出到 stdout。
+
+    中文 Windows 的控制台编码是 GBK，遇到 GBK 里没有的字符（`↳`、emoji、
+    别的 CJK 扩展字符）时 `print` 会抛 UnicodeEncodeError，把整轮导出/检查
+    打成 traceback。而这些字符有两个来源：我们自己写的装饰符（如检查报告的
+    `↳`），以及**上游可控文本**（commit message / PR 标题里带的 emoji）。
+    因此这里统一兜底：编码失败时按目标编码替换成 `?` 再输出，绝不让一行日志
+    崩掉整个流程。GUI 侧的 stdout 是 UTF-8 管道，不会走到这个分支。
+    """
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(msg.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
 
 # --- 协作式中断 ---
@@ -384,6 +398,25 @@ def _http_error_hint(code) -> str:
     return ""
 
 
+def _transport_hint(err) -> str:
+    """把「传输层中断」翻译成可操作提示（补在错误信息前面）。
+
+    与 `_http_error_hint` 分开：那个按 HTTP 状态码翻译，这个按异常类型。
+    两者都会出现在最终错误里，`http_get` 的兜底路径把两个拼在一起。
+    """
+    if isinstance(err, http.client.IncompleteRead):
+        return "（响应正文没读完，连接中途被断开；属临时网络故障，可重试）"
+    if isinstance(err, http.client.RemoteDisconnected):
+        return "（服务端提前断开连接且未返回响应；可重试）"
+    if isinstance(err, (http.client.BadStatusLine, http.client.LineTooLong)):
+        return "（响应格式异常，通常是连接被中间设备截断；可重试）"
+    if isinstance(err, http.client.NotConnected):
+        return "（连接未建立；检查代理 / 防火墙设置）"
+    if isinstance(err, TimeoutError):
+        return "（读取超时；网络较慢或响应过大，可重试）"
+    return "（连接异常，可重试）"
+
+
 def http_get(url: str, token: str | None, accept: str = "application/vnd.github+json"):
     headers = {
         "Accept": accept,
@@ -434,12 +467,32 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
         except urllib.error.URLError as e:
             _sleep(BACKOFF ** attempt)
             last_err = e
+        except (http.client.HTTPException, OSError) as e:
+            # 传输层中断：连接被对端断开、正文没读完、状态行残缺、超时。
+            #
+            # **这一条必须排在 HTTPError / URLError 之后**：HTTPError 是 URLError
+            # 子类、URLError 是 OSError 子类，顺序反过来就永远走不到上面两条分支，
+            # 限流等待与 401/403/404 的提示全废。
+            #
+            # 为什么不接住就会打死整轮导出（实测）：http.client.IncompleteRead 的
+            # 继承链是 IncompleteRead → HTTPException → Exception，**既不是
+            # HTTPError 也不是 URLError，更不是 OSError**。以前它直接冒泡：
+            # 一次中途断流就让导出停在「拉取 pull requests ...」，一次重试都没有。
+            # 同类还有 RemoteDisconnected / BadStatusLine / LineTooLong /
+            # NotConnected —— 都属于「重试一下很可能就好」的临时故障。
+            last_err = e
+            log(f"  [warn] 连接中断（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
+                f"{type(e).__name__}: {e}")
+            _sleep(BACKOFF ** attempt)
     if last_err is None:
         raise RuntimeError(f"请求失败 {url}: 重试 {MAX_RETRIES} 次仍未成功（未捕获到具体异常）")
     # 兜底路径同样附可操作提示：403/429/5xx 走重试耗尽时，光有
     # "HTTP Error 403: HTTP 403" 用户仍不知道是限流还是权限问题。
     code = getattr(last_err, "code", None)
-    raise RuntimeError(f"请求失败 {url}{_http_error_hint(code)}: {last_err}")
+    raise RuntimeError(
+        f"请求失败 {url}{_http_error_hint(code)}: "
+        f"{_transport_hint(last_err)}{last_err}"
+    )
 
 
 def paginate(url: str, token: str | None, max_items: int, label: str):
@@ -544,8 +597,14 @@ def map_pr(item: dict, files: list | None = None, comments: list | None = None) 
         "assignees": [slim_user(a) for a in (item.get("assignees") or [])],
         "labels": [slim_label(l) for l in (item.get("labels") or [])],
         "milestone": slim_milestone(item.get("milestone")),
-        "comments": item.get("comments") or 0,
-        "review_comments": item.get("review_comments") or 0,
+        # /pulls 列表项**没有** comments / review_comments 字段（实测字段表里
+        # 只有 comments_url / review_comment_url）。这里写 0 属于「没问过就编数字」，
+        # 与「失败 ≠ 空结果」同一条纪律冲突，故一律写 None 表示未知：
+        #   · comments 由 PR 详情段抓到评论后回写真实条数；
+        #   · review_comments（行级评审意见）不在本镜像范围内，永远 None。
+        # 查看器用 `${pr.comments || 0}` 渲染，None 与 0 显示效果一致。
+        "comments": item.get("comments"),
+        "review_comments": item.get("review_comments"),
         "commits": item.get("commits") or 0,
         "changed_files": item.get("changed_files") or 0,
         "additions": item.get("additions") or 0,
@@ -896,7 +955,15 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
         except urllib.error.URLError as e:
             _sleep(BACKOFF ** attempt)
             last_err = e
-    raise RuntimeError(f"GraphQL 请求失败: {last_err}")
+        except (http.client.HTTPException, OSError) as e:
+            # 与 http_get 同一漏洞、同一修法：IncompleteRead 等传输层中断
+            # 既不是 HTTPError 也不是 URLError，以前会直接冒泡打死整轮检查。
+            # 顺序同样必须排在 HTTPError / URLError 之后。
+            last_err = e
+            log(f"  [warn] GraphQL 连接中断（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
+                f"{type(e).__name__}: {e}")
+            _sleep(BACKOFF ** attempt)
+    raise RuntimeError(f"GraphQL 请求失败{_transport_hint(last_err)}: {last_err}")
 
 
 def map_html_to_aliases(htmls: list, pending: set, aliases: dict) -> None:
@@ -1541,6 +1608,59 @@ def build_meta_self_description(args, incremental: bool) -> dict:
     return {"limits": limits, "options": options}
 
 
+def comment_reuse_ok(kind: str, old: dict | None) -> bool:
+    """增量复用时判断「上轮真的抓到评论了」。
+
+    **这里是唯一一份判据实现**：`export()` 逐步复用它，`tests/test_export_reuse.py`
+    也直接测它。判据写死在循环体里时无法单测，正是本 PR 修的两个缺陷能长期潜伏
+    的直接原因（导出侧复用判据此前零测试覆盖）。
+
+    两种 kind 必须用**不同的标记键**，原因不是风格而是事实：
+
+    - ``kind="issue"``：``/issues`` 列表项**带** ``comments`` 字段，所以
+      「上游说 0 条」是可靠信息，历史上据此写 ``comments_fetched=True`` 是对的。
+    - ``kind="pr"``：``/pulls`` 列表项**没有** ``comments`` 字段（实测字段表里
+      只有 comments_url / review_comment_url）。旧实现 `if comments > 0`
+      恒假，走 else 写死 True —— 本机 99 个 PR 里 93 个是这种**假 true**，
+      一条评论都没抓过。键名相同就永远命中复用，改判据也救不了，
+      因此 PR 侧必须换新键，且**绝不认**旧的 ``comments_fetched``。
+
+    两种 kind 都接受「上轮存下了非空评论数组」作为兜底证据（覆盖标记引入之前的
+    老包）。都不再接受「上游计数为 0」作为免标记理由 —— 那会让旧条目永远
+    补不上标记，与全量检查形成死循环。
+    """
+    if not isinstance(old, dict):
+        return False
+    if old.get("issue_comments"):
+        return True
+    if kind == "pr":
+        return bool(old.get("pr_comments_fetched"))
+    return bool(old.get("comments_fetched"))
+
+
+def pr_reuse_ok(old: dict | None, pr: dict, incremental: bool, skip_details: bool) -> bool:
+    """整个 PR 条目能否整条复用（详情 + 评论都确认过、且 updated_at 未变）。"""
+    return bool(
+        incremental
+        and not skip_details
+        and isinstance(old, dict)
+        and old.get("updated_at") == pr.get("updated_at")
+        and (old.get("files_fetched") or old.get("files"))
+        and comment_reuse_ok("pr", old)
+    )
+
+
+def issue_reuse_ok(old: dict | None, item: dict, incremental: bool, skip_details: bool) -> bool:
+    """整个 Issue 条目能否整条复用。"""
+    return bool(
+        incremental
+        and not skip_details
+        and isinstance(old, dict)
+        and old.get("updated_at") == item.get("updated_at")
+        and comment_reuse_ok("issue", old)
+    )
+
+
 def export(args) -> Path:
     # 每轮导出都必须重置进度状态：GUI 在同一进程内连续导出多个组合时，
     # 上一轮遗留的 overall=100 会让新一轮首帧直接显示 100%（见 reset_progress）。
@@ -1925,25 +2045,8 @@ def export(args) -> Path:
         # 进度放在循环最前：命中缓存走 continue 的也会计入，纯增量全命中时进度条照常走完
         if t_pr("PR 详情", i, len(raw_prs)):
             progress("PR 详情", i, len(raw_prs), f"#{num} {str(pr.get('title') or '')[:40]}")
-        # 复用判据：上轮「真的抓到了」才复用。旧缓存没有 *_fetched 标记时，
-        # 退化为「有非空内容即视为成功」（空内容无法区分失败与空结果，宁可重拉一次）。
-        old_files_ok = bool(old and (old.get("files_fetched") or old.get("files")))
-        old_comments_ok = bool(
-            old
-            and (
-                old.get("comments_fetched")
-                or old.get("issue_comments")
-                or not (pr.get("comments") or 0)   # 本来就没有评论，无需抓取
-            )
-        )
-        if (
-            incremental
-            and not args.skip_details
-            and old
-            and old.get("updated_at") == pr.get("updated_at")
-            and old_files_ok
-            and old_comments_ok
-        ):
+        # 复用判据见 comment_reuse_ok / pr_reuse_ok（唯一实现，单测直接覆盖）
+        if pr_reuse_ok(old, pr, incremental, args.skip_details):
             prs.append(old)
             n_pr_reuse += 1
             continue
@@ -1951,7 +2054,7 @@ def export(args) -> Path:
         comments = []
         pr_commits = []
         files_fetched = False
-        comments_fetched = False
+        pr_comments_fetched = False
         if not args.skip_details:
             try:
                 raw_files = paginate(f"{API}/repos/{repo}/pulls/{num}/files", token, 300, f"pr#{num} files")
@@ -1964,30 +2067,46 @@ def export(args) -> Path:
                 pr_commits = [map_commit(c, []) for c in raw_pc]
             except Exception as e:
                 log(f"  [warn] PR#{num} commits 失败: {e}")
-            if (pr.get("comments") or 0) > 0:
-                try:
-                    raw_c = paginate(f"{API}/repos/{repo}/issues/{num}/comments", token, 200, f"pr#{num} comments")
-                    comments = [
-                        {
-                            "user": slim_user(c.get("user")),
-                            "created_at": c.get("created_at"),
-                            "body": c.get("body") or "",
-                        }
-                        for c in raw_c
-                    ]
-                    comments_fetched = True
-                except Exception as e:
-                    log(f"  [warn] PR#{num} comments 失败: {e}")
-            else:
-                # 无评论：视为已确认，无需每轮重查
-                comments_fetched = True
+            # PR 对话评论**无条件抓一次**。
+            #
+            # 旧实现是 `if (pr.get("comments") or 0) > 0:`，但 `/pulls` 列表项
+            # 根本没有 comments 字段（实测字段表里只有 comments_url /
+            # review_comment_url），判断恒为假 → 走 else 分支写死
+            # `comments_fetched = True`。结果是：**所有包的 PR 对话评论从未被抓过**，
+            # 还被假标记伪装成「已确认」，全量检查也看不出来。
+            #
+            # 抓到空结果同样算「已确认」（comments_fetched = True），
+            # 下轮起靠 pr_comments_fetched 复用，不会每轮重拉。
+            try:
+                raw_c = paginate(f"{API}/repos/{repo}/issues/{num}/comments", token, 200, f"pr#{num} comments")
+                comments = [
+                    {
+                        "user": slim_user(c.get("user")),
+                        "created_at": c.get("created_at"),
+                        "body": c.get("body") or "",
+                    }
+                    for c in raw_c
+                ]
+                pr_comments_fetched = True
+            except Exception as e:
+                log(f"  [warn] PR#{num} comments 失败: {e}")
             n_pr_fetch += 1
         entry = map_pr(pr, files, comments)
         entry["merged"] = bool(pr.get("merged_at"))
         entry["commits_list"] = pr_commits
         # 成功标记：与 files 内容解耦，保证「抓到空结果」与「没抓到」可区分
         entry["files_fetched"] = files_fetched
-        entry["comments_fetched"] = comments_fetched
+        # PR 评论**必须用独立键**，不能沿用 comments_fetched：
+        # 旧实现那个恒假闸门给所有 PR 写过假的 comments_fetched=true，
+        # 键名相同就永远命中复用、永远不重抓。换键后旧包等价于「从来没有标记」，
+        # 本轮必然重抓一次，自愈。检查侧也只认这个新键（见 fullcheck.py）。
+        entry["pr_comments_fetched"] = pr_comments_fetched
+        entry.pop("comments_fetched", None)   # 顺手清掉旧键，避免两个键并存误导后人
+        # 列表接口没有 comments 字段，以实际抓取结果为准回写。
+        # 只有「抓全了」才写：paginate 上限 200，正好 200 说明被截断，
+        # 此时写 len() 反而会把真实条数改小。
+        if pr_comments_fetched and len(comments) < 200:
+            entry["comments"] = len(comments)
         prs.append(entry)
     prs.sort(key=lambda p: (p.get("number") or 0), reverse=True)
     log(f"  PRs: {len(prs)}（详情新拉 {n_pr_fetch}, 缓存复用 {n_pr_reuse}）")
@@ -2043,23 +2162,19 @@ def export(args) -> Path:
         if t_issue("Issues", i, len(raw_issues_all)):
             progress("Issues", i, len(raw_issues_all), f"#{num} {str(item.get('title') or '')[:40]}")
         old = prev_issues.get(num)
-        # 复用判据：同 PR 段。旧缓存无 comments_fetched 标记时，退化为
-        # 「有非空评论 / 本来就没有评论」才算成功，失败产生的空数组会被重拉。
-        old_comments_ok = bool(
-            old
-            and (
-                old.get("comments_fetched")
-                or old.get("issue_comments")
-                or not (item.get("comments") or 0)
-            )
-        )
-        if (
-            incremental
-            and not args.skip_details
-            and old
-            and old.get("updated_at") == item.get("updated_at")
-            and old_comments_ok
-        ):
+        # 复用判据见 comment_reuse_ok / issue_reuse_ok（唯一实现，单测直接覆盖）。
+        #
+        # 历史：这里曾有一条 `or not (item.get("comments") or 0)`（「上游说 0 条
+        # 就不用抓」）。它看似合理，实际是个死循环：老包（comments_fetched 是
+        # 后加的标记）里的无评论条目永远命中这条捷径 → 整条复用并 continue →
+        # 既不发请求、也永远不补标记 → 全量检查每轮都判它「评论没抓到」。
+        # 去掉之后，这类条目会重拉一次；抓到空结果同样写 comments_fetched=True
+        # （见下方 else 分支），一轮即收敛，此后永久复用。
+        #
+        # 注意：PR 段**不能**照搬这个写法 —— 旧包里 PR 的 comments_fetched 是
+        # 假 true（那个恒假闸门写出来的），没有标记可补，只能换新键，
+        # 见 comment_reuse_ok 的 docstring 与 PR 详情段。
+        if issue_reuse_ok(old, item, incremental, args.skip_details):
             issues.append(old)
             n_i_reuse += 1
             if issue_limit_reached(len(issues)):

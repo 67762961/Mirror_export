@@ -67,6 +67,9 @@
 - 分支独有 commit 的逐条 diff 走 `--max-branch-diffs`（默认 30，0=不拉；`--skip-details` 强制为 0）：只为非 stub 节点拉取，按 `author_date` 新→旧排序以保证预算优先给最近提交；命中上一轮 `graph` 节点缓存的**不消耗预算**。预算耗尽后剩余节点只保留骨架（图上不断链），不报错。
 - 查看器查提交一律走 `commitPool()` / `findCommitAnywhere()`（主干 → graph → PR 内 → Release compare 按 sha 去重合并），**禁止再写只查 `D.commits` 的查找**：分支独有提交与未合并 PR 的提交不在 `commits.js` 里，只查主干会让它们点开报「未找到」。Commit 页的 ref 切换（`commitRefs` / `commitsForRef`）从 `graph.refs` 取选项、沿 `parents` 回溯（需带环状保护），无 `graph.js` 的旧包要退回平铺列表。**「可点」判定也要走池**（Release 详情、分支详情、分支树行都用 `findCommitAnywhere`）；但 **stub 节点虽在池中也必须排除**（`!cell.stub`），否则点进去是空提交页。
 - `http_get` 的错误处理：**任何会 `continue` 重试的分支都必须先更新 `last_err`**，否则重试耗尽时报错是 `请求失败 <url>: None`，用户无从判断原因。致命错误与重试耗尽**两条出口**都要附可操作提示（401/403/404/5xx 分别说明 Token/权限/资源/服务端）。禁止只在内层分支写 hint、却让外层兜底路径裸插值 `last_err`。
+- **重试必须覆盖传输层中断，不只是 HTTP 状态码**（`http_get` 与 `graphql_post` 都适用，改这里前必读）：`http.client.IncompleteRead` 的继承链是 `IncompleteRead → HTTPException → Exception`，**既不是 `HTTPError`、也不是 `URLError`、更不是 `OSError`**。以前只接后两者，于是「响应正文没读完」（弱网、大响应、连接被中途切断）会**一次都不重试**直接冒泡，把整轮导出打死在实际是临时故障的地方（现场实测：拉 PR 列表时 `IncompleteRead(725407 bytes read, 58291 more expected)`，导出停在「拉取 pull requests ...」）。同类还有 `RemoteDisconnected` / `BadStatusLine` / `LineTooLong` / `NotConnected` / 超时。因此两个函数都有 `except (http.client.HTTPException, OSError)` 分支。
+- **该分支的顺序不能动**：`HTTPError` 是 `URLError` 子类、`URLError` 是 `OSError` 子类。新分支必须排在 `HTTPError` / `URLError` **之后**，否则限流等待（403/429 + `X-RateLimit-Reset`）和 401/403/404 的 `_http_error_hint` 提示全废，且不会有任何报错——属于静默回归。`tests/test_http_retry.py` 的 `BranchOrderTest` 守着这条。
+- 传输层异常的日志用 `[warn]` 打一行「第 N/M 次，重试」再退避，**不要**用 `[错误]`：它属于可继续的降级，且 `[warn]` 前缀在 `gui_core` 里已被判为 warn 级，不会升级成红色报错。
 - 判断 PR 是否已合并**只能看 `merged_at`**，不能用 `state == "closed"` 推断（closed 可能是直接关闭未合并）。`map_pr` 里曾出现 `... or state == "closed" and False` 这类恒假死代码，看着像处理了 closed 实则无效——清理死代码时优先删掉而不是留着。
 - README 的默认值必须与实现一致：**CLI 与 GUI 的默认数不同**（GUI 80 PR/80 Issue/100 Commit/50 Tag；CLI `--max-prs/--max-issues/--max-tags` 默认 0=全部、`--max-commits 100`）。改默认值时同时改 README 的「限制」表，别只改代码。
 - `commitPool()` 合并时**非 stub 必须优先于 stub**：stub 是「历史未导出」的占位（message/parents 皆空），若它先占住 sha，后面 release compare 里的真实记录会被 Map 去重丢掉 → 老 tag 的提交列表 0 条、详情页空标题。导出侧也要配合：`_add_stub` **不得覆盖已有真实记录的 sha**（release compare 的 commits 不进 `graph.nodes`，必须单独收集 `release_known` 再判断）。
@@ -98,5 +101,10 @@
 - 表格类组件里，**表头与数据必须使用同一种对齐**：数值列 `th` 和 `td` 都要带同一个类（仓库表用 `.num`），否则「表头左对齐、数字右对齐」看起来就是纵列歪的（用户反馈过）。
 - 仓库表的列宽布局（改之前先读）：`table-layout: fixed` + 两侧定宽（`.repo-col` 26% / `.time-col` 19%）+ 中间 `calc(55% / 7)` 等分。计数列等宽居中、表头与数字同一条中心线。最小列宽由**最长的表头**决定（`Issue(open)` 实测 57.7px + 内边距 28 = 86px），低于它表头会被挤断。窄屏 <900px 退回 `auto` 布局并给 `min-width: 86px`，宁可不等宽也不裁字。**不要用内容自适应来定列宽**：位数变化会让列宽跳动，「每列等宽、中心对齐」的观感立刻消失。
 - 「选项」行现有 5 个勾选框，行内间距取 `theme.OPTIONS_ROW_SPACING`（12px，不再是行内写死的 18px）。实测最窄 913 下仍余 244px、最小高度不变（735 / 637）；**再加勾选框前必须先量**，别把这一行撑到换行——换行会直接顶高最小高度，进而挤不进 1366×768 的可用高度 728。
-- `tests/` 是本项目唯一的自动化测试目录（标准库 `unittest`，不联网）。改 `write_hub_root` / `read_hub_order` / `--hub-root` 校验后必须跑 `python -m unittest discover -s tests`；本机若 `python` 不可用，用 `D:\ENGINEERING\Python\_dsh_probe2.exe`。
+- `tests/` 是本项目唯一的自动化测试目录（标准库 `unittest`，不联网）。改 `write_hub_root` / `read_hub_order` / `--hub-root` 校验，或改任何增量复用判据（`comment_reuse_ok` / `pr_reuse_ok` / `issue_reuse_ok`）后，必须跑一遍全量测试。
+- **跑测试必须用能直接执行的解释器路径**（本机实测，写进文档是为了别再有人照抄一条跑不通的命令）：
+  - ✅ 推荐：`& 'D:\ENGINEERING\Python\_dsh_probe2.exe' -m unittest discover -s tests`
+  - ⚠️ `python`（PATH 里指向 `D:\ENGINEERING\Python\python.exe`）**在本机 PowerShell 里跑不了**，报 `请求的操作需要提升 (os error 740)`——它是需要提权的启动器。文档里的 `python …` 示例在别的机器上通常没问题，本机请改用上面那条。
+  - ❌ **禁止用 `python3`**：本机它命中 Windows Store 占位程序，**静默失败、退出码 0、零输出**，看起来像"测试全过了"，实际一个都没跑（实测踩过）。
+  - 需要绝对稳妥时，先 `& <解释器> -c "import sys; print(sys.executable, sys.version)"` 确认能跑再继续。
 - 修改或新增算法/数据结构前，必须先阅读 ARCHITECTURE.md，确认数据流和调用链。

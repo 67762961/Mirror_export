@@ -227,6 +227,12 @@ python export.py --repo owner/RepoB --out D:\mirrors\RepoB --hub-root D:\mirrors
 - **版本对比**：base / head 可选**分支或标签**，像 GitHub 一样看「head 相对 base 领先/落后多少、分叉点在哪、head 独有哪些提交」。默认是「默认分支 → 最新标签」。文件差异只在导出时预计算过的情况下显示（内网不能现算任意两点的 diff）：默认分支 ↔ 某分支用分支详情页缓存的那份，标签 ↔ 上一标签用 Release 缓存的那份；方向相反时不做展示（增删会对调）
 - **文件浏览**：默认分支文件树 + 已缓存的文本源码
 
+**评论抓取范围**（与上次导出是否完整直接相关，值得单独说明）：
+
+- **Issue 与 PR 的对话评论都会抓**（`/issues/{n}/comments`），含作者、时间与正文，正文里的外链图同样下载到 `assets/externals/`，查看器详情页可直接阅读。
+- **PR 的行级评审意见（review comments）不在镜像范围内**：当前查看器不渲染它，镜像只保留一个 `review_comments` 计数占位（该数据未知时为 `null`，而不是编造成 0）。
+- 判断「评论抓没抓到」看两个标记，**不可混用**：Issue 用 `comments_fetched`，PR 用 `pr_comments_fetched`。`/pulls` 列表接口不返回评论计数，旧版本曾据此把 PR 评论恒判为「已抓取」，导致 PR 对话评论从未真正下载——新版本已换键修正，老包重导一轮即可补齐。
+
 ## 检查镜像是否全量
 
 导出会受数量上限（`--max-prs` / `--max-issues` / `--max-commits` 等）约束，撞上限时是**静默截断**——
@@ -242,6 +248,17 @@ python export.py --check-full --out D:\mirrors\Csv_reader
 # 只看本地：不联网，查包自身空洞与历史断链（不需要 Token）
 python export.py --check-full --check-offline --out D:\mirrors\Csv_reader
 ```
+
+> **本机 PowerShell 特别说明**：上面的 `python` 在**开发机**上跑不起来
+> （PATH 里的 `D:\ENGINEERING\Python\python.exe` 是需要提权的启动器，报
+> `请求的操作需要提升 (os error 740)`）。本机请换成可执行的解释器路径：
+>
+> ```powershell
+> & 'D:\ENGINEERING\Python\_dsh_probe2.exe' export.py --check-full --out D:\mirrors\Csv_reader
+> ```
+>
+> 另外**不要用 `python3`**：本机它命中 Windows Store 占位程序，静默失败、
+> 零输出、退出码 0，看起来像执行成功其实什么都没跑。
 
 结果写在包里 `log/` 目录下的 `full-check.md`（人读，可直接发给同事）与 `full-check.json`（机器可读）。
 检查结束后界面会弹一条**两句话总结**：有漏时黄色（第一句说漏了什么，第二句说要把哪个设置调到多少），
@@ -304,3 +321,40 @@ Start-Process C:\_TOOLS\Mirror_export\preview\index.html
 1. 外网执行 `export.py`（加 `--force`）
 2. 把新输出目录拷入内网，替换旧目录
 3. 旧目录可归档保留，便于对照历史快照
+
+## 跑自动化测试
+
+测试用标准库 `unittest`，**不联网**、不写项目目录，约 2 秒跑完。
+
+```powershell
+# 在仓库根目录执行（含 export.py / fullcheck.py 的那一层）
+& 'D:\ENGINEERING\Python\_dsh_probe2.exe' -m unittest discover -s tests -q
+```
+
+期望最后一行是 `OK`（`OK (skipped=N)` 也属正常）。
+
+> **用例数会随解释器不同而变化，这是正常的**：`tests/test_notice_bar.py` 依赖 PyQt6，
+> 装没装 PyQt6 决定那批 UI 用例是**真正执行**还是**被跳过**（本机 3.11 环境 235 个，
+> 3.12 环境 223 个 + 1 skip）。所以判断标准是「`OK` 且 `FAILED` 为零」，**不要**拿总数当基线。
+
+> **本机解释器注意**（实测，别照抄网上的写法）：
+>
+> - `python`：本机 PATH 指向 `D:\ENGINEERING\Python\python.exe`，它是需要提权的启动器，
+>   在 PowerShell 里报 `请求的操作需要提升 (os error 740)`，跑不了。
+>   上面那条 `_dsh_probe2.exe` 是可直接执行的等价解释器。
+> - `python3`：**不要用**。本机它命中 Windows Store 占位程序，**静默失败、零输出、
+>   退出码 0** —— 看起来像"全部通过"，实际一个用例都没跑。
+> - 想确认解释器能跑：`& <解释器> -c "import sys; print(sys.executable, sys.version)"`。
+
+只跑某一组用例（排查时更快）：
+
+```powershell
+& 'D:\ENGINEERING\Python\_dsh_probe2.exe' -m unittest tests.test_export_reuse -v
+& 'D:\ENGINEERING\Python\_dsh_probe2.exe' -m unittest tests.test_full_check -v
+```
+
+改了以下任何一处，都必须重跑全量测试：增量复用判据
+（`export.comment_reuse_ok` / `pr_reuse_ok` / `issue_reuse_ok`）、
+全量检查判定（`fullcheck.offline_items`）、日志分级（`gui_core.classify_log_line`）、
+阶段表（`export.STAGES` / `CHECK_STAGES`）。
+
