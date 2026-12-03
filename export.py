@@ -1560,6 +1560,59 @@ def build_meta_self_description(args, incremental: bool) -> dict:
     return {"limits": limits, "options": options}
 
 
+def comment_reuse_ok(kind: str, old: dict | None) -> bool:
+    """增量复用时判断「上轮真的抓到评论了」。
+
+    **这里是唯一一份判据实现**：`export()` 逐步复用它，`tests/test_export_reuse.py`
+    也直接测它。判据写死在循环体里时无法单测，正是本 PR 修的两个缺陷能长期潜伏
+    的直接原因（导出侧复用判据此前零测试覆盖）。
+
+    两种 kind 必须用**不同的标记键**，原因不是风格而是事实：
+
+    - ``kind="issue"``：``/issues`` 列表项**带** ``comments`` 字段，所以
+      「上游说 0 条」是可靠信息，历史上据此写 ``comments_fetched=True`` 是对的。
+    - ``kind="pr"``：``/pulls`` 列表项**没有** ``comments`` 字段（实测字段表里
+      只有 comments_url / review_comment_url）。旧实现 `if comments > 0`
+      恒假，走 else 写死 True —— 本机 99 个 PR 里 93 个是这种**假 true**，
+      一条评论都没抓过。键名相同就永远命中复用，改判据也救不了，
+      因此 PR 侧必须换新键，且**绝不认**旧的 ``comments_fetched``。
+
+    两种 kind 都接受「上轮存下了非空评论数组」作为兜底证据（覆盖标记引入之前的
+    老包）。都不再接受「上游计数为 0」作为免标记理由 —— 那会让旧条目永远
+    补不上标记，与全量检查形成死循环。
+    """
+    if not isinstance(old, dict):
+        return False
+    if old.get("issue_comments"):
+        return True
+    if kind == "pr":
+        return bool(old.get("pr_comments_fetched"))
+    return bool(old.get("comments_fetched"))
+
+
+def pr_reuse_ok(old: dict | None, pr: dict, incremental: bool, skip_details: bool) -> bool:
+    """整个 PR 条目能否整条复用（详情 + 评论都确认过、且 updated_at 未变）。"""
+    return bool(
+        incremental
+        and not skip_details
+        and isinstance(old, dict)
+        and old.get("updated_at") == pr.get("updated_at")
+        and (old.get("files_fetched") or old.get("files"))
+        and comment_reuse_ok("pr", old)
+    )
+
+
+def issue_reuse_ok(old: dict | None, item: dict, incremental: bool, skip_details: bool) -> bool:
+    """整个 Issue 条目能否整条复用。"""
+    return bool(
+        incremental
+        and not skip_details
+        and isinstance(old, dict)
+        and old.get("updated_at") == item.get("updated_at")
+        and comment_reuse_ok("issue", old)
+    )
+
+
 def export(args) -> Path:
     # 每轮导出都必须重置进度状态：GUI 在同一进程内连续导出多个组合时，
     # 上一轮遗留的 overall=100 会让新一轮首帧直接显示 100%（见 reset_progress）。
@@ -1944,23 +1997,8 @@ def export(args) -> Path:
         # 进度放在循环最前：命中缓存走 continue 的也会计入，纯增量全命中时进度条照常走完
         if t_pr("PR 详情", i, len(raw_prs)):
             progress("PR 详情", i, len(raw_prs), f"#{num} {str(pr.get('title') or '')[:40]}")
-        # 复用判据：上轮「真的抓到了」才复用。旧缓存没有 *_fetched 标记时，
-        # 退化为「有非空内容即视为成功」（空内容无法区分失败与空结果，宁可重拉一次）。
-        old_files_ok = bool(old and (old.get("files_fetched") or old.get("files")))
-        # PR 评论只认**新键** pr_comments_fetched。
-        # 绝不能再认 comments_fetched：旧实现给所有 PR 写过假的 true，
-        # 认它就等于把「一条都没抓过」判成「已确认」，永远修不好。
-        old_comments_ok = bool(
-            old and (old.get("pr_comments_fetched") or old.get("issue_comments"))
-        )
-        if (
-            incremental
-            and not args.skip_details
-            and old
-            and old.get("updated_at") == pr.get("updated_at")
-            and old_files_ok
-            and old_comments_ok
-        ):
+        # 复用判据见 comment_reuse_ok / pr_reuse_ok（唯一实现，单测直接覆盖）
+        if pr_reuse_ok(old, pr, incremental, args.skip_details):
             prs.append(old)
             n_pr_reuse += 1
             continue
@@ -2076,9 +2114,9 @@ def export(args) -> Path:
         if t_issue("Issues", i, len(raw_issues_all)):
             progress("Issues", i, len(raw_issues_all), f"#{num} {str(item.get('title') or '')[:40]}")
         old = prev_issues.get(num)
-        # 复用判据：**只认成功标记或上轮存下的非空评论**。
+        # 复用判据见 comment_reuse_ok / issue_reuse_ok（唯一实现，单测直接覆盖）。
         #
-        # 曾经这里还有一条 `or not (item.get("comments") or 0)`（「上游说 0 条
+        # 历史：这里曾有一条 `or not (item.get("comments") or 0)`（「上游说 0 条
         # 就不用抓」）。它看似合理，实际是个死循环：老包（comments_fetched 是
         # 后加的标记）里的无评论条目永远命中这条捷径 → 整条复用并 continue →
         # 既不发请求、也永远不补标记 → 全量检查每轮都判它「评论没抓到」。
@@ -2087,17 +2125,8 @@ def export(args) -> Path:
         #
         # 注意：PR 段**不能**照搬这个写法 —— 旧包里 PR 的 comments_fetched 是
         # 假 true（那个恒假闸门写出来的），没有标记可补，只能换新键，
-        # 见 PR 详情段的 pr_comments_fetched 与注释。
-        old_comments_ok = bool(
-            old and (old.get("comments_fetched") or old.get("issue_comments"))
-        )
-        if (
-            incremental
-            and not args.skip_details
-            and old
-            and old.get("updated_at") == item.get("updated_at")
-            and old_comments_ok
-        ):
+        # 见 comment_reuse_ok 的 docstring 与 PR 详情段。
+        if issue_reuse_ok(old, item, incremental, args.skip_details):
             issues.append(old)
             n_i_reuse += 1
             if issue_limit_reached(len(issues)):
