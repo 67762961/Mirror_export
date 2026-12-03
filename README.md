@@ -294,6 +294,7 @@ python export.py --check-full --check-offline --out D:\mirrors\Csv_reader
 | 速率限制 | Token 配额约 5000 次/小时。遇到限流会按 `Retry-After` → `X-RateLimit-Reset` → 60s 三段式自动等待；权限不足的 403 会立刻报错而不是白等 |
 | 请求已启用 gzip | API 响应按 `Content-Encoding` 自动解压，实测带宽约为不压缩时的 1/4~1/6。图片不压缩（与 2MB 上限的判定方式冲突） |
 | `api.github.com` 复用连接 | 走代理时每请求省约 137ms。图片等会 302 的地址不走复用（`http.client` 不跟随重定向） |
+| 并发拉取 | Commit diff / 文件内容 / 图片三段并发（默认 6 路、8 请求/秒），实测约 4~5 倍。撞到限流会**全局**降速，不是各自重试——实测「各自重试」的裸并发反而比串行慢 2.4 倍 |
 
 ## 精简包（只要代码不看 PR）
 

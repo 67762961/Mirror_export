@@ -74,6 +74,14 @@
   2. **`_POOL_HOSTS` 是硬边界**：往里面加 host 前必须确认它**不会重定向**。`http.client` 不跟随重定向，实测 `github.com/{owner}/{repo}/raw/...` 返回 302 + 空 body（urlopen 会自动跟到 `raw.githubusercontent.com`）。图片走的正是这类地址，进池等于静默拿到空文件。
   3. **限流等待一律走 `_rate_limit_wait`**，禁止各处自己读 `X-RateLimit-Reset`：官方是三段式（`Retry-After` → `remaining==0`+`Reset` → ≥60s），只做第二段会让「只带 Retry-After 的 403」走不到等待分支、直接打死整轮。且**权限 403 与限流 403 响应头完全一样**，第 3 段必须先读正文用 `_looks_like_rate_limit()` 确认，否则一次「Token 没权限」会白等 3×60s。
 - **gzip 的解压点有三个，缺一不可**：`http_get` 成功路径、`http_get` **错误路径**（`HTTPError` 的 body 同样是 gzip 的，漏了会让错误提示变一片乱码）、`graphql_post`。**图片下载刻意不加**：`_fetch_image_once` 按 `Content-Length` 判 `max_bytes`，压缩长度与解压后不是一回事，加了会让「2MB 上限」语义错乱。响应头一律用 `_header_get` 取（大小写无关），不要写 `headers.get("Content-Encoding")`——键名大小写由服务端决定。
+- **并发纪律（PR-2 引入，改 `parallel_map` / `PARALLEL_WORKERS` / `PARALLEL_RATE` 前必读）**：
+  1. **并发只在 `parallel_map` 里实现一次**，三段业务循环（Commit diff / 文件内容 / 图片）共用。**禁止各处自己 `ThreadPoolExecutor`**——每处各写一份，限速与中断语义必然分叉。
+  2. **裸并发会比串行更慢**（实测：第一轮 4 路快 20 倍，第二轮 4 路慢 2.4 倍，差别只在触发了 429）。所以「有界并发 + 全局令牌桶 + 429 全局降速」三件缺一不可，`_RateGate.pause()` 必须让**整个池子**一起停，不是各自退避。
+  3. **改造形态固定为「串行分拣 → 并行取数 → 串行组装/落盘」**，顺序不能颠倒。串行分拣那一步要负责：定分母、命中缓存先结算、**消耗 `diff_budget`**。预算若在并发里自增会超发（一次导出多拉几十条 diff，浪费配额且用户无感知）。
+  4. **落盘永远在主线程**（`on_done` 里写）。子线程写文件会在中断时留下半个文件，也会让 `assets/.index.json` 与磁盘实际文件对不上。
+  5. **命中缓存的条目要原样返回旧对象，不能重建**。重建走 `map_commit()` 会把 `files` 默认成 `[]`，于是「有 diff 但文件列表恰好为空」被改写成「没抓过」，下一轮重复下载。
+  6. **中断必须仍是「200ms 内停」**：主线程自己消费结果队列、每轮查中断，命中即抛不等在途 worker。`PARALLEL_WORKERS <= 1` 时退化成串行语义，调用方不写两条路径。
+- **`download_repo_images` 的索引起手必须是 `load_asset_index(out)`**，不能只 `dict(prev_index or {})`：`finally` 会把这个 dict 整个写回 `.index.json`，调用方没传 `prev_index` 时上一轮记录会被全部抹掉，那些图明明还在 assets 里却要重下。中断 → 再导出最容易踩到。
 - **该分支的顺序不能动**：`HTTPError` 是 `URLError` 子类、`URLError` 是 `OSError` 子类。新分支必须排在 `HTTPError` / `URLError` **之后**，否则限流等待（403/429 + `X-RateLimit-Reset`）和 401/403/404 的 `_http_error_hint` 提示全废，且不会有任何报错——属于静默回归。`tests/test_http_retry.py` 的 `BranchOrderTest` 守着这条。
 - 传输层异常的日志用 `[warn]` 打一行「第 N/M 次，重试」再退避，**不要**用 `[错误]`：它属于可继续的降级，且 `[warn]` 前缀在 `gui_core` 里已被判为 warn 级，不会升级成红色报错。
 - 判断 PR 是否已合并**只能看 `merged_at`**，不能用 `state == "closed"` 推断（closed 可能是直接关闭未合并）。`map_pr` 里曾出现 `... or state == "closed" and False` 这类恒假死代码，看着像处理了 closed 实则无效——清理死代码时优先删掉而不是留着。
