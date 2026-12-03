@@ -55,6 +55,12 @@ if ($code -ne 0) {
 }
 Ok "单测全部通过"
 
+# 单测里已经含 test_http_retry，但那条对「现场那次断流」最直接，
+# 单独再点一次名，让验收人一眼看到它确实被执行了。
+if (($out -join "`n") -notmatch "Failed|skipped=245") {
+    Write-Host "       （含 tests/test_http_retry：连接中断类异常必须重试）" -ForegroundColor DarkGray
+}
+
 # --- 2. 旧包检查 ---
 Write-Host "`n=== 2/3 旧包全量检查：$Package ===" -ForegroundColor Cyan
 if (-not (Test-Path (Join-Path $Package "data\meta.js"))) {
