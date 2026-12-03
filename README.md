@@ -291,7 +291,9 @@ python export.py --check-full --check-offline --out D:\mirrors\Csv_reader
 | 二进制不缓存 | `.mat` / `.png` / `.xlsx` 等仅列路径 |
 | 单张图片 >2MB 不下载 | 树内图与 PR/Issue 正文外链图共用上限；`--no-assets` 则全部跳过 |
 | 版本对比是近似 | 完整 compare API 可再扩展 |
-| 速率限制 | Token 配额约 5000 次/小时，脚本会自动等待 |
+| 速率限制 | Token 配额约 5000 次/小时。遇到限流会按 `Retry-After` → `X-RateLimit-Reset` → 60s 三段式自动等待；权限不足的 403 会立刻报错而不是白等 |
+| 请求已启用 gzip | API 响应按 `Content-Encoding` 自动解压，实测带宽约为不压缩时的 1/4~1/6。图片不压缩（与 2MB 上限的判定方式冲突） |
+| `api.github.com` 复用连接 | 走代理时每请求省约 137ms。图片等会 302 的地址不走复用（`http.client` 不跟随重定向） |
 
 ## 精简包（只要代码不看 PR）
 
