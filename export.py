@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gzip
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
+import ssl
 import sys
 import threading
 import time
@@ -194,9 +197,300 @@ def _io_call(fn, what: str = ""):
 
 
 def _fetch_once(req, timeout: float):
-    """单次 HTTP GET：连接 + 读完正文，整体作为一次可放弃 IO。"""
+    """单次 HTTP GET/POST：连接 + 读完正文，整体作为一次可放弃 IO。
+
+    `api.github.com` 走连接池（见 `_HttpPool`），其它 host 保持 urlopen 行为。
+    分流的理由只有一个：**`http.client` 不跟随重定向**。
+    """
+    host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+    if host in _POOL_HOSTS:
+        return _pooled_fetch(req, timeout)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read(), dict(resp.headers)
+
+
+# --- 连接复用 ---
+# 为什么需要：`urllib.request.urlopen` 每次调用都新建 TCP + TLS 连接；走本地代理时
+# 还要重新发一次 `CONNECT` 隧道。实测（代理场景 127.0.0.1:7897，各 20 次取中位）：
+#
+#   每次新建连接  234 ms/请求
+#   复用同一连接   97 ms/请求      → 省 137 ms/请求
+#
+# 872 次请求的包约省 2 分钟；PR-2 开并发后连接被多个 worker 共享，收益还会放大。
+#
+# ⚠ **只对 `_POOL_HOSTS` 开池**，理由见 `_pooled_fetch` 的注释。
+_POOL_HOSTS = {"api.github.com"}
+
+# 每个 host 最多留几条空闲连接。PR-2 的 6 路并发下 8 条够用且不至于把句柄耗光。
+_POOL_MAX_IDLE = 8
+
+
+class _HttpPool:
+    """按 host 复用的 HTTPS 连接池（线程安全）。
+
+    设计取舍：
+
+    1. **只缓存空闲连接，不限制在途数量**。并发上限是 PR-2 的事（`_ParallelMap`），
+       这里只解决「同一条连接能不能被下一次请求用上」。
+    2. **连接一律假定可能是坏的**。服务端会在 keep-alive 超时后悄悄关连接，
+       复用时才暴露成 `RemoteDisconnected` / `BadStatusLine`。`_pooled_fetch` 遇到
+       这类异常会丢连接、新建一条、重试一次——**只重试一次**，避免掩盖真故障。
+    3. **不缓存 TLS 上下文之外的状态**。代理配置在每次建连时现取，用户中途改
+       环境变量也能生效。
+    """
+
+    def __init__(self) -> None:
+        self._idle: dict[str, list] = {}
+        self._lock = threading.Lock()
+
+    def _proxy_for(self, host: str) -> tuple[str, int] | None:
+        """取该 host 该走的代理；不走代理返回 None。
+
+        用 `urllib.request.getproxies()` 而不是直接读环境变量：它同时认
+        `https_proxy` / `HTTPS_PROXY` / 系统代理设置，与 urlopen 的行为一致。
+        """
+        try:
+            proxies = urllib.request.getproxies()
+        except Exception:  # noqa: BLE001 - 取代理失败不该打死导出
+            return None
+        raw = proxies.get("https") or proxies.get("http") or ""
+        if not raw:
+            return None
+        # getproxies() 返回的可能是 "127.0.0.1:7897" 或 "http://127.0.0.1:7897"
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"http://{raw}")
+        if not parsed.hostname:
+            return None
+        return parsed.hostname, int(parsed.port or 8080)
+
+    def _new_conn(self, host: str, timeout: float):
+        proxy = self._proxy_for(host)
+        if proxy:
+            conn = http.client.HTTPSConnection(
+                proxy[0], proxy[1], timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+            # 隧道：让代理把后续字节转发到目标 host。必须在第一次 request 前调。
+            conn.set_tunnel(host, 443)
+        else:
+            conn = http.client.HTTPSConnection(
+                host, 443, timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+        return conn
+
+    def acquire(self, host: str, timeout: float):
+        with self._lock:
+            bucket = self._idle.get(host) or []
+            while bucket:
+                conn = bucket.pop()
+                # sock 为 None 表示对端已关（或从未连上），直接用会抛
+                if getattr(conn, "sock", None) is not None:
+                    conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
+                    return conn
+                self._close_quietly(conn)
+        return self._new_conn(host, timeout)
+
+    def release(self, host: str, conn) -> None:
+        with self._lock:
+            bucket = self._idle.setdefault(host, [])
+            if len(bucket) < _POOL_MAX_IDLE:
+                bucket.append(conn)
+                return
+        self._close_quietly(conn)
+
+    def discard(self, conn) -> None:
+        self._close_quietly(conn)
+
+    @staticmethod
+    def _close_quietly(conn) -> None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 - 关连接失败不影响任何事
+            pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                self._close_quietly(conn)
+
+
+_POOL = _HttpPool()
+
+
+def _pooled_fetch(req, timeout: float):
+    """走连接池的一次请求；异常语义与 `urllib.request.urlopen` 保持一致。
+
+    **为什么只给 `api.github.com` 用**：`http.client` **不会跟随重定向**。
+    实测 `https://github.com/{owner}/{repo}/raw/...` 返回 302 + 空 body，
+    而 `urlopen` 会自动跟到 `raw.githubusercontent.com` 拿到 6034 字节真内容。
+    图片下载走的正是这类会 302 的地址（user-attachments / github.com 直链），
+    进池就等于静默拿到空文件。API 端点不重定向，所以只给它开池。
+
+    **必须手工构造 `HTTPError`**：连接池路径拿不到 urllib 的异常包装。漏了这一步
+    `except urllib.error.HTTPError` 那条分支永远不触发——限流等待、401/403/404 的
+    提示全部失效，**而且不会有任何报错**，属于静默回归。
+    """
+    parsed = urllib.parse.urlparse(req.full_url)
+    host = (parsed.hostname or "").lower()
+    # path 必须带上 query，否则分页参数全丢（`?per_page=100&page=2` 会变成 `/pulls`）
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    method = (req.get_method() or "GET").upper()
+    body = req.data
+    headers = dict(req.header_items())
+
+    conn = _POOL.acquire(host, timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+    except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+            http.client.CannotSendRequest, http.client.NotConnected) as e:
+        # 复用到了一条对端已关的连接。丢掉它、新建一条、重试一次。
+        # **只重试一次**：再失败就是真故障，交给上层重试循环（它有退避与计数）。
+        #
+        # ⚠ 这里刻意**不**捕获宽泛的 `ConnectionError` / `OSError`：它们是
+        # 「网络真的断了」而不是「这条连接恰好过期」，拿它们触发重连会掩盖真故障、
+        # 让一次断网变成两次超时。只接「连接状态异常」这几个精确类型。
+        _POOL.discard(conn)
+        conn = _POOL._new_conn(host, timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+        except BaseException:
+            # 新建的连接也失败：这是真故障（网络断了 / 代理挂了），
+            # 不在这里继续重试，交给上层 http_get 的重试循环（它有退避与计数）。
+            _POOL.discard(conn)
+            raise
+
+    try:
+        payload = resp.read()
+        resp_headers = dict(resp.getheaders())
+        status = resp.status
+    except BaseException:
+        # 读正文失败（IncompleteRead 等）：连接状态未知，不能归还
+        _POOL.discard(conn)
+        raise
+
+    # 3xx 必须当错误抛，不能当内容返回——池只用于不重定向的 host，
+    # 真收到 3xx 说明前提被打破了，要让它响亮地失败而不是静默拿空 body。
+    if status >= 400 or status in (301, 302, 303, 307, 308):
+        _POOL.discard(conn)   # 错误响应的连接状态不可靠，别复用
+        # 用 dict 而不是 resp.headers：`_header_get` 认 dict，大小写无关的处理
+        # 已在它内部做掉。urlopen 抛的 HTTPError 带的是 HTTPMessage，两者都能被
+        # `_header_get` 读，行为一致。
+        #
+        # fp 必须传**已读出的正文**（包成 BytesIO）：上层 `http_get` 的错误分支
+        # 会调 `e.read()` 取 detail 拼进报错文案。传 None 会让 `e.read()` 抛
+        # AttributeError，把「403 限流」变成「AttributeError: 'NoneType'」。
+        raise urllib.error.HTTPError(
+            req.full_url, status, f"HTTP {status}", resp_headers, io.BytesIO(payload))
+
+    _POOL.release(host, conn)
+    return payload, resp_headers
+
+
+
+# --- 响应压缩 ---
+# GitHub 的 REST / GraphQL 响应支持 gzip。官方文档从未写明这一点（只有响应头里的
+# `Vary: Accept-Encoding` 间接佐证），但实测有效：同一个 commit 列表端点从 432.7 KB
+# 降到 82.6 KB（5.2x），`git/trees?recursive=1` 从 17.2 MB 降到 3.08 MB（5.6x），
+# 后者耗时 4.41s → 0.61s。
+#
+# ⚠ 图片下载**不加**这个头（见 `_fetch_image_once`）：它按 `Content-Length` 判断是否
+# 超过 max_bytes，而压缩后的 Content-Length 与解压后字节数不是一回事，加了会让
+# 「2MB 上限」的语义错乱。
+
+def _header_get(headers, name: str) -> str:
+    """大小写无关地取一个响应头。
+
+    `_fetch_once` 返回的是 `dict(resp.headers)`，键名的大小写由**服务端**决定
+    （GitHub 发的是 `Content-Encoding`，但代理或中间设备可能改写）。按精确名取
+    会在遇到 `content-encoding` 时静默漏解压 → `json.loads` 炸成乱码。
+    """
+    if not headers:
+        return ""
+    want = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == want:
+            return str(v or "")
+    return ""
+
+
+def _rate_limit_wait(headers) -> float | None:
+    """按 GitHub 官方三段式算该等多久；不该等则返回 None。
+
+    官方原文（docs.github.com → rate-limits-for-the-rest-api）的处理顺序：
+
+      1. 有 `Retry-After` → 按它等。**secondary rate limit 常见，且常常只给这个**
+      2. 否则 `X-RateLimit-Remaining == 0` → 按 `X-RateLimit-Reset` 等（primary limit）
+      3. 两者都没有 → 等 ≥60s
+
+    **历史 bug（本函数就是修它的）**：旧实现只认第 2 条。于是「只带 Retry-After
+    的 403」走不到任何等待分支，直接抛 RuntimeError 打死整轮导出——现场表现是
+    「网络一抖导出就失败」，用户重跑一次又好了，查不出原因。
+
+    返回 None 表示「不是限流等待场景」，调用方应回落到第 3 条（等 60s）。
+    """
+    ra = _header_get(headers, "Retry-After")
+    if ra:
+        try:
+            return max(1.0, float(ra))
+        except (TypeError, ValueError):
+            # 有头但值看不懂（HTTP-date 形式等）→ 保守等一分钟
+            return 60.0
+
+    remaining = _header_get(headers, "X-RateLimit-Remaining")
+    if remaining.strip() == "0":
+        reset = _header_get(headers, "X-RateLimit-Reset")
+        try:
+            wait = int(reset or 0) - int(time.time()) + 1
+        except (TypeError, ValueError):
+            return 60.0
+        return max(1.0, float(wait)) if wait > 0 else 1.0
+
+    return None
+
+
+def _looks_like_rate_limit(detail: str) -> bool:
+    """错误正文是不是在说「被限流」。
+
+    为什么需要它：**权限不足的 403 与限流的 403 长得一样**（都是 403、都没有
+    `Retry-After`、`X-RateLimit-Remaining` 也都还是正常值）。如果不区分，一次
+    「Token 没勾 repo 权限」会先白等 60s 再重试 3 次 = 180 秒，然后才报错，
+    用户会以为程序卡死。
+
+    GitHub 的两种限流文案（实测）：
+      - primary:   "API rate limit exceeded for user ID xxx."
+      - secondary: "You have exceeded a secondary rate limit."
+    两者都含 "rate limit"，所以一个子串判断就够。
+    """
+    low = (detail or "").lower()
+    return "rate limit" in low
+
+
+def _gzip_decode(body: bytes, headers: dict) -> bytes:
+    """按 `Content-Encoding` 解压响应正文；非 gzip 时原样返回。
+
+    解码失败**不抛**：少数代理会声明 gzip 却发明文（或截断），此时按明文处理
+    比打死整轮导出好——真乱码会在后面的 `json.loads` 或写盘处暴露。
+
+    三个接入点缺一不可：`http_get` 成功路径、`http_get` 错误路径（`HTTPError`
+    的 body 同样可能是 gzip 的，漏了会让错误提示变乱码）、`graphql_post`。
+    """
+    enc = _header_get(headers, "Content-Encoding").lower()
+    if enc != "gzip" or not body:
+        return body
+    try:
+        return gzip.decompress(body)
+    except (OSError, EOFError):
+        return body
 
 
 # --- 阶段表：顺序即执行顺序，权重只影响进度条平滑度，不影响导出行为 ---
@@ -422,6 +716,9 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
         "Accept": accept,
         "User-Agent": "Mirror_export/1.0",
         "X-GitHub-Api-Version": "2022-11-28",
+        # 请求 gzip：实测带宽降到 1/4~1/6（见 _gzip_decode 的注释）。
+        # 解压统一在 _gzip_decode 里做，三个接入点缺一不可。
+        "Accept-Encoding": "gzip",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -434,14 +731,27 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
         try:
             # 整次「连接 + 读完正文」作为一次可放弃 IO：中断时立刻返回，不等 timeout
             body, resp_headers = _io_call(lambda r=req: _fetch_once(r, 60), url)
-            remaining = resp_headers.get("X-RateLimit-Remaining")
-            if remaining is not None and int(remaining) < 5:
-                reset = int(resp_headers.get("X-RateLimit-Reset", "0") or 0)
-                wait = max(0, reset - int(time.time())) + 1
+            body = _gzip_decode(body, resp_headers)
+            remaining = _header_get(resp_headers, "X-RateLimit-Remaining")
+            # 只在**确实为 0**时主动等待。旧实现写 `int(remaining) < 5`，但官方
+            # 明确说这个值因多区域处理会忽高忽低、不可当精确值用（"avoid logic
+            # that depends on an exact remaining count"），于是「剩 4 次」就停下来
+            # 干等一小时的情况完全没必要——真用完会在下一次请求拿 403。
+            if remaining.strip() == "0":
+                reset = _header_get(resp_headers, "X-RateLimit-Reset")
+                try:
+                    wait = int(reset or 0) - int(time.time()) + 1
+                except (TypeError, ValueError):
+                    wait = 60
                 if wait > 0:
-                    log(f"  [rate-limit] 剩余 {remaining}，等待 {wait}s ...")
-                    _sleep(min(wait, 90))
-            ctype = resp_headers.get("Content-Type", "")
+                    # 日志要说**实际**睡多久：单次等待被 _sleep 上限截到 90s，
+                    # 而 reset 可能在一小时后。写成「等待 1092s」会让人以为
+                    # 程序要睡满 18 分钟，实际只睡 90s 就继续下一轮。
+                    nap = min(wait, 90)
+                    log(f"  [rate-limit] 剩余 0（配额将在 {wait}s 后重置），"
+                        f"本轮先等 {nap}s ...")
+                    _sleep(nap)
+            ctype = _header_get(resp_headers, "Content-Type")
             if "application/json" in ctype:
                 return json.loads(body.decode("utf-8")), resp_headers
             return body, resp_headers
@@ -450,17 +760,37 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
             # 否则重试耗尽后报错文案里是 None，无法判断是限流/权限/网络。
             last_err = e
             if e.code in (403, 429):
-                reset = e.headers.get("X-RateLimit-Reset")
-                if reset:
-                    wait = max(0, int(reset) - int(time.time())) + 1
-                    log(f"  [rate-limit] HTTP {e.code}，等待 {wait}s ...")
-                    _sleep(min(wait, 90))
-                    continue
+                wait = _rate_limit_wait(e.headers)
+                if wait is None:
+                    # 没有 Retry-After、也没有 Reset 头时不能无脑等 60s：
+                    # 权限不足的 403 长得一模一样，白等 3×60s 才报错会让人以为卡死。
+                    # 先读一下错误正文，确认是不是限流文案。
+                    raw_probe = _io_call(lambda err=e: err.read(), url)
+                    detail = _gzip_decode(raw_probe, dict(e.headers or {})).decode(
+                        "utf-8", errors="replace")[:300]
+                    if not _looks_like_rate_limit(detail):
+                        raise RuntimeError(
+                            f"HTTP {e.code} for {url}{_http_error_hint(e.code)}: {detail}"
+                        ) from e
+                    # 官方三段式的第三段：确认是限流但没给任何时间头 → 等 60s
+                    wait = 60.0
+                    log(f"  [rate-limit] HTTP {e.code}（无 Retry-After / Reset），"
+                        f"按 {wait:.0f}s 退避 ...")
+                else:
+                    # 日志要说**实际**睡多久：_sleep 单次上限 90s，而 reset 可能在
+                    # 一小时后。写「等待 1092s」会让人以为要睡满 18 分钟。
+                    log(f"  [rate-limit] HTTP {e.code}（{wait:.0f}s 后恢复），"
+                        f"本轮先等 {min(wait, 90):.0f}s ...")
+                _sleep(min(wait, 90))
+                continue
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
                 continue
-            # 错误正文同样可能卡在网络上（服务端先发头再慢吞吞吐 body），走同一条可放弃通道
-            detail = _io_call(lambda err=e: err.read(), url).decode("utf-8", errors="replace")[:300]
+            # 错误正文同样可能卡在网络上（服务端先发头再慢吞吞吐 body），走同一条可放弃通道；
+            # 且它同样可能是 gzip 的——不解压会让 detail 变成一片乱码。
+            raw_detail = _io_call(lambda err=e: err.read(), url)
+            detail = _gzip_decode(raw_detail, dict(e.headers or {})).decode(
+                "utf-8", errors="replace")[:300]
             raise RuntimeError(
                 f"HTTP {e.code} for {url}{_http_error_hint(e.code)}: {detail}"
             ) from e
@@ -922,6 +1252,8 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
         "Accept": "application/vnd.github+json",
         "User-Agent": "Mirror_export/1.0",
         "Content-Type": "application/json",
+        # 同 http_get：GraphQL 响应同样支持 gzip，解压走 _gzip_decode
+        "Accept-Encoding": "gzip",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -931,26 +1263,37 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
         check_cancel()   # 与 http_get 同口径：每次尝试前可退出
         try:
             # 同 http_get：整次请求走可放弃通道，中断时立刻返回
-            body, _ = _io_call(lambda r=req: _fetch_once(r, 60), "graphql")
+            body, resp_headers = _io_call(lambda r=req: _fetch_once(r, 60), "graphql")
+            body = _gzip_decode(body, resp_headers)
             obj = json.loads(body.decode("utf-8"))
             if obj.get("errors"):
                 msgs = "; ".join(str(e.get("message") or e) for e in obj["errors"][:3])
                 raise RuntimeError(f"GraphQL errors: {msgs}")
             return obj
         except urllib.error.HTTPError as e:
+            last_err = e   # 与 http_get 同口径：会 continue 的分支先更新 last_err
             if e.code in (403, 429):
-                reset = e.headers.get("X-RateLimit-Reset")
-                if reset:
-                    wait = max(0, int(reset) - int(time.time())) + 1
-                    if wait > 0:
-                        log(f"  [rate-limit] GraphQL HTTP {e.code}，等待 {wait}s ...")
-                        _sleep(min(wait, 90))
-                        continue
+                wait = _rate_limit_wait(e.headers)
+                if wait is None:
+                    raw_probe = _io_call(lambda err=e: err.read(), "graphql")
+                    detail = _gzip_decode(raw_probe, dict(e.headers or {})).decode(
+                        "utf-8", errors="replace")[:300]
+                    if not _looks_like_rate_limit(detail):
+                        raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
+                    wait = 60.0
+                    log(f"  [rate-limit] GraphQL HTTP {e.code}"
+                        f"（无 Retry-After / Reset），按 {wait:.0f}s 退避 ...")
+                else:
+                    log(f"  [rate-limit] GraphQL HTTP {e.code}"
+                        f"（{wait:.0f}s 后恢复），本轮先等 {min(wait, 90):.0f}s ...")
+                _sleep(min(wait, 90))
+                continue
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
-                last_err = e
                 continue
-            detail = _io_call(lambda err=e: err.read(), "graphql").decode("utf-8", errors="replace")[:300]
+            raw_detail = _io_call(lambda err=e: err.read(), "graphql")
+            detail = _gzip_decode(raw_detail, dict(e.headers or {})).decode(
+                "utf-8", errors="replace")[:300]
             raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
         except urllib.error.URLError as e:
             _sleep(BACKOFF ** attempt)

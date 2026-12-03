@@ -246,6 +246,65 @@ python export.py --repo owner/name --full   # 强制全量
   错误文案用 `_transport_hint()`（按异常类型）与 `_http_error_hint()`（按状态码）拼。
   `tests/test_http_retry.py` 守着重试生效与分支顺序两件事。
 - `paginate`：`per_page=100` 翻页，`max_items<=0` 表示尽量拉全；
+
+**网络层（改 `_fetch_once` / `_POOL_HOSTS` / `_rate_limit_wait` 前先读）**
+
+三条互相独立的能力，都挂在 `_fetch_once` 这一个 seam 上：
+
+| 能力 | 实现 | 实测收益 |
+|------|------|----------|
+| 响应压缩 | `Accept-Encoding: gzip` + `_gzip_decode` | 带宽降到 1/4~1/6 |
+| 连接复用 | `_HttpPool`（按 host 复用 HTTPS 连接，含代理隧道） | 走代理时 234ms → 97ms/请求 |
+| 限流三段式 | `_rate_limit_wait` | 抖动不再打死整轮 |
+
+**gzip 的三个解压接入点缺一不可**：`http_get` 成功路径、`http_get` **错误路径**
+（`HTTPError` 的 body 同样是 gzip 的，漏了会让错误提示变一片乱码）、`graphql_post`。
+`_gzip_decode` 解码失败**不抛**（少数代理会声明 gzip 却发明文），按明文返回。
+头名取值一律走 `_header_get`（大小写无关），因为 `dict(resp.headers)` 的键名大小写
+由服务端决定。
+
+> **图片下载刻意不加 gzip**：`_fetch_image_once` 按 `Content-Length` 判断是否超过
+> `max_bytes`，而压缩后的长度与解压后不是一回事，加了会让「2MB 上限」语义错乱。
+
+**连接池只给 `_POOL_HOSTS`（当前只有 `api.github.com`）开**，理由只有一条：
+**`http.client` 不跟随重定向**。实测 `github.com/{owner}/{repo}/raw/...` 返回
+302 + 空 body，而 `urlopen` 会自动跟到 `raw.githubusercontent.com` 拿到真内容。
+图片走的正是这类地址（user-attachments / github.com 直链），进池等于静默拿到空文件。
+API 端点不重定向，所以只给它开池。**往 `_POOL_HOSTS` 加 host 前必须确认它不重定向。**
+
+池路径有三处必须手工处理，漏了都是**静默回归**：
+
+1. 自己抛 `urllib.error.HTTPError`。漏了 `except HTTPError` 永远不触发，
+   限流等待与 401/403/404 提示全部失效，**而且不报错**。
+2. `HTTPError` 的 `fp` 传**已读出的正文**（`io.BytesIO`）。上层错误分支会调
+   `e.read()` 取 detail，传 `None` 会让「403 限流」变成「AttributeError」。
+3. 3xx 当错误抛，不能当内容返回——池只用于不重定向的 host，真收到 3xx 说明
+   前提被打破了，要让它响亮地失败。
+
+自愈：复用到对端已关的连接会暴露成 `RemoteDisconnected` / `BadStatusLine`，
+此时丢连接、新建、**只重试一次**（再失败交给上层重试循环，它有退避与计数）。
+
+**限流三段式**（`_rate_limit_wait`，官方 `rate-limits-for-the-rest-api`）：
+
+1. 有 `Retry-After` → 按它等。**secondary rate limit 常常只给这个**
+2. 否则 `X-RateLimit-Remaining == 0` → 按 `X-RateLimit-Reset` 等
+3. 两者都没有 → 等 ≥60s
+
+旧实现只做了第 2 段，于是「只带 Retry-After 的 403」走不到任何等待分支，
+直接抛错打死整轮——现场表现是「网络一抖就失败，重跑又好了」。
+
+第 3 段有个陷阱：**权限不足的 403 与限流的 403 响应头完全一样**（都是 403、
+都没有 `Retry-After`）。所以必须读错误正文用 `_looks_like_rate_limit()` 确认，
+否则一次「Token 没勾 repo 权限」会先白等 3×60s 才报错，用户以为程序卡死。
+
+成功路径只在 `X-RateLimit-Remaining` **确实为 0** 时等待。旧实现是 `< 5`，但官方
+明确说该值因多区域处理会忽高忽低、不可当精确值用（"avoid logic that depends on
+an exact remaining count"），剩 4 次就干等一小时完全没必要。
+
+> **已知边界**：GraphQL 的 primary limit 超限返回 **200 而不是 4xx**，只靠 body 里
+> 的 `errors` 判断。本模块目前只处理它的 HTTP 4xx/5xx，200+errors 路径未接入限流
+> 等待（GraphQL 请求量小，每包个位数，暂不构成瓶颈）。
+
 - `map_pr` / `map_issue` / `map_commit` / `map_file`：把 GitHub API 裁剪成镜像用的精简结构；
 - `export()` 内 branches 段：分支清单 + 头部摘要 + 与默认分支对比，含纯落后分支的 0 请求快路径；
 - `js_assign` / `parse_data_js`：`data/*.js` 写出与回读（增量合并的基础）；
