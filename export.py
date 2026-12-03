@@ -58,7 +58,20 @@ SKIP_DIR_PREFIX = (".git/", "node_modules/", ".venv/", "__pycache__/")
 
 
 def log(msg: str) -> None:
-    print(msg, flush=True)
+    """把一行输出到 stdout。
+
+    中文 Windows 的控制台编码是 GBK，遇到 GBK 里没有的字符（`↳`、emoji、
+    别的 CJK 扩展字符）时 `print` 会抛 UnicodeEncodeError，把整轮导出/检查
+    打成 traceback。而这些字符有两个来源：我们自己写的装饰符（如检查报告的
+    `↳`），以及**上游可控文本**（commit message / PR 标题里带的 emoji）。
+    因此这里统一兜底：编码失败时按目标编码替换成 `?` 再输出，绝不让一行日志
+    崩掉整个流程。GUI 侧的 stdout 是 UTF-8 管道，不会走到这个分支。
+    """
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(msg.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
 
 # --- 协作式中断 ---
