@@ -226,6 +226,58 @@ def _header_get(headers, name: str) -> str:
     return ""
 
 
+def _rate_limit_wait(headers) -> float | None:
+    """按 GitHub 官方三段式算该等多久；不该等则返回 None。
+
+    官方原文（docs.github.com → rate-limits-for-the-rest-api）的处理顺序：
+
+      1. 有 `Retry-After` → 按它等。**secondary rate limit 常见，且常常只给这个**
+      2. 否则 `X-RateLimit-Remaining == 0` → 按 `X-RateLimit-Reset` 等（primary limit）
+      3. 两者都没有 → 等 ≥60s
+
+    **历史 bug（本函数就是修它的）**：旧实现只认第 2 条。于是「只带 Retry-After
+    的 403」走不到任何等待分支，直接抛 RuntimeError 打死整轮导出——现场表现是
+    「网络一抖导出就失败」，用户重跑一次又好了，查不出原因。
+
+    返回 None 表示「不是限流等待场景」，调用方应回落到第 3 条（等 60s）。
+    """
+    ra = _header_get(headers, "Retry-After")
+    if ra:
+        try:
+            return max(1.0, float(ra))
+        except (TypeError, ValueError):
+            # 有头但值看不懂（HTTP-date 形式等）→ 保守等一分钟
+            return 60.0
+
+    remaining = _header_get(headers, "X-RateLimit-Remaining")
+    if remaining.strip() == "0":
+        reset = _header_get(headers, "X-RateLimit-Reset")
+        try:
+            wait = int(reset or 0) - int(time.time()) + 1
+        except (TypeError, ValueError):
+            return 60.0
+        return max(1.0, float(wait)) if wait > 0 else 1.0
+
+    return None
+
+
+def _looks_like_rate_limit(detail: str) -> bool:
+    """错误正文是不是在说「被限流」。
+
+    为什么需要它：**权限不足的 403 与限流的 403 长得一样**（都是 403、都没有
+    `Retry-After`、`X-RateLimit-Remaining` 也都还是正常值）。如果不区分，一次
+    「Token 没勾 repo 权限」会先白等 60s 再重试 3 次 = 180 秒，然后才报错，
+    用户会以为程序卡死。
+
+    GitHub 的两种限流文案（实测）：
+      - primary:   "API rate limit exceeded for user ID xxx."
+      - secondary: "You have exceeded a secondary rate limit."
+    两者都含 "rate limit"，所以一个子串判断就够。
+    """
+    low = (detail or "").lower()
+    return "rate limit" in low
+
+
 def _gzip_decode(body: bytes, headers: dict) -> bytes:
     """按 `Content-Encoding` 解压响应正文；非 gzip 时原样返回。
 
@@ -483,14 +535,21 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
             # 整次「连接 + 读完正文」作为一次可放弃 IO：中断时立刻返回，不等 timeout
             body, resp_headers = _io_call(lambda r=req: _fetch_once(r, 60), url)
             body = _gzip_decode(body, resp_headers)
-            remaining = resp_headers.get("X-RateLimit-Remaining")
-            if remaining is not None and int(remaining) < 5:
-                reset = int(resp_headers.get("X-RateLimit-Reset", "0") or 0)
-                wait = max(0, reset - int(time.time())) + 1
+            remaining = _header_get(resp_headers, "X-RateLimit-Remaining")
+            # 只在**确实为 0**时主动等待。旧实现写 `int(remaining) < 5`，但官方
+            # 明确说这个值因多区域处理会忽高忽低、不可当精确值用（"avoid logic
+            # that depends on an exact remaining count"），于是「剩 4 次」就停下来
+            # 干等一小时的情况完全没必要——真用完会在下一次请求拿 403。
+            if remaining.strip() == "0":
+                reset = _header_get(resp_headers, "X-RateLimit-Reset")
+                try:
+                    wait = int(reset or 0) - int(time.time()) + 1
+                except (TypeError, ValueError):
+                    wait = 60
                 if wait > 0:
                     log(f"  [rate-limit] 剩余 {remaining}，等待 {wait}s ...")
                     _sleep(min(wait, 90))
-            ctype = resp_headers.get("Content-Type", "")
+            ctype = _header_get(resp_headers, "Content-Type")
             if "application/json" in ctype:
                 return json.loads(body.decode("utf-8")), resp_headers
             return body, resp_headers
@@ -499,12 +558,26 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
             # 否则重试耗尽后报错文案里是 None，无法判断是限流/权限/网络。
             last_err = e
             if e.code in (403, 429):
-                reset = e.headers.get("X-RateLimit-Reset")
-                if reset:
-                    wait = max(0, int(reset) - int(time.time())) + 1
-                    log(f"  [rate-limit] HTTP {e.code}，等待 {wait}s ...")
-                    _sleep(min(wait, 90))
-                    continue
+                wait = _rate_limit_wait(e.headers)
+                if wait is None:
+                    # 没有 Retry-After、也没有 Reset 头时不能无脑等 60s：
+                    # 权限不足的 403 长得一模一样，白等 3×60s 才报错会让人以为卡死。
+                    # 先读一下错误正文，确认是不是限流文案。
+                    raw_probe = _io_call(lambda err=e: err.read(), url)
+                    detail = _gzip_decode(raw_probe, dict(e.headers or {})).decode(
+                        "utf-8", errors="replace")[:300]
+                    if not _looks_like_rate_limit(detail):
+                        raise RuntimeError(
+                            f"HTTP {e.code} for {url}{_http_error_hint(e.code)}: {detail}"
+                        ) from e
+                    # 官方三段式的第三段：确认是限流但没给任何时间头 → 等 60s
+                    wait = 60.0
+                    log(f"  [rate-limit] HTTP {e.code}（无 Retry-After / Reset），"
+                        f"按 {wait:.0f}s 退避 ...")
+                else:
+                    log(f"  [rate-limit] HTTP {e.code}，等待 {wait:.0f}s ...")
+                _sleep(min(wait, 90))
+                continue
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
                 continue
@@ -993,17 +1066,24 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
                 raise RuntimeError(f"GraphQL errors: {msgs}")
             return obj
         except urllib.error.HTTPError as e:
+            last_err = e   # 与 http_get 同口径：会 continue 的分支先更新 last_err
             if e.code in (403, 429):
-                reset = e.headers.get("X-RateLimit-Reset")
-                if reset:
-                    wait = max(0, int(reset) - int(time.time())) + 1
-                    if wait > 0:
-                        log(f"  [rate-limit] GraphQL HTTP {e.code}，等待 {wait}s ...")
-                        _sleep(min(wait, 90))
-                        continue
+                wait = _rate_limit_wait(e.headers)
+                if wait is None:
+                    raw_probe = _io_call(lambda err=e: err.read(), "graphql")
+                    detail = _gzip_decode(raw_probe, dict(e.headers or {})).decode(
+                        "utf-8", errors="replace")[:300]
+                    if not _looks_like_rate_limit(detail):
+                        raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
+                    wait = 60.0
+                    log(f"  [rate-limit] GraphQL HTTP {e.code}"
+                        f"（无 Retry-After / Reset），按 {wait:.0f}s 退避 ...")
+                else:
+                    log(f"  [rate-limit] GraphQL HTTP {e.code}，等待 {wait:.0f}s ...")
+                _sleep(min(wait, 90))
+                continue
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
-                last_err = e
                 continue
             raw_detail = _io_call(lambda err=e: err.read(), "graphql")
             detail = _gzip_decode(raw_detail, dict(e.headers or {})).decode(
