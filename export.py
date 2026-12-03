@@ -1266,7 +1266,14 @@ def download_repo_images(
     """
     assets_dir = out / "assets"
     assets_dir.mkdir(exist_ok=True)
-    index = dict(prev_index or {})
+    # **必须从磁盘上的索引起手，不能只用传入的 prev_index**：
+    # `finally` 里会把这个 dict 整个写回 `.index.json`。若只从 prev_index 起手，
+    # 调用方没传（或传了空）时会把上一轮已下的记录全部抹掉，那些图下一轮就要
+    # 重下——而 assets 目录里其实还有文件。实测：中断一轮之后再导出，
+    # 上一轮下好的图全部重下。
+    index = load_asset_index(out)
+    if prev_index:
+        index.update(prev_index)
     n_new = 0
     n_skip = 0
     # 先筛出候选，拿到分母
@@ -1284,7 +1291,10 @@ def download_repo_images(
         stage_begin(stage, len(candidates))
     throttle = make_throttle(1)
     try:
-        for i, t in enumerate(candidates, 1):
+        # 1) 串行分拣：命中复用的先结算，其余进待下载列表（拿到准确分母）
+        todo = []
+        done_n = 0
+        for t in candidates:
             check_cancel()   # 放在命中复用的 continue 之前：中断不必等缓存扫描完
             path = t.get("path") or ""
             sha = t.get("sha") or ""
@@ -1296,24 +1306,42 @@ def download_repo_images(
                 and dst.stat().st_size > 0
             ):
                 n_skip += 1
-                if stage and throttle(stage, i, len(candidates)):
-                    progress(stage, i, len(candidates), path)
+                done_n += 1
+                if stage and throttle(stage, done_n, len(candidates)):
+                    progress(stage, done_n, len(candidates), path)
                 continue
-            try:
+            todo.append(t)
+
+        # 2) 并行取字节。**只取字节，不写盘**——导出全程必须只有一个写者，
+        #    子线程写文件会在中断时留下半个文件，也会让 assets/.index.json
+        #    与磁盘上的实际文件对不上。
+        if todo:
+            def _fetch_image(t):
                 raw, _ = http_get(t["url"], token, accept="application/vnd.github.raw")
-                data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", errors="replace")
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(data)
-                index[path] = sha
-                n_new += 1
-                if stage and throttle(stage, i, len(candidates)):
-                    progress(stage, i, len(candidates), path)
-                elif not stage and n_new % 20 == 0:
+                return raw if isinstance(raw, bytes) else str(raw).encode(
+                    "utf-8", errors="replace")
+
+            def _on_image(_idx, t, data):
+                nonlocal n_new, done_n
+                path = t.get("path") or ""
+                sha = t.get("sha") or ""
+                if data is not None:
+                    # 主线程落盘：唯一的写者
+                    dst = assets_dir / asset_rel(path)
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(data)
+                        index[path] = sha
+                        n_new += 1
+                    except Exception as e:  # noqa: BLE001
+                        log(f"  [warn] 图片 {path} 写盘失败: {e}")
+                done_n += 1
+                if stage and throttle(stage, done_n, len(candidates)):
+                    progress(stage, done_n, len(candidates), path)
+                elif not stage and n_new and n_new % 20 == 0:
                     log(f"  图片资源: {n_new}")
-            except Exception as e:
-                log(f"  [warn] 图片 {path} 失败: {e}")
-                if stage and throttle(stage, i, len(candidates)):
-                    progress(stage, i, len(candidates), path)
+
+            parallel_map(_fetch_image, todo, what="图片资源", on_done=_on_image)
     finally:
         # 被中断时也要落盘：已下载的图下一轮才能命中复用，否则全部重下
         save_asset_index(out, index)
@@ -1811,16 +1839,19 @@ def download_body_images(
         stage_begin(stage, len(targets))
     throttle = make_throttle(1)
     try:
-        for i, url in enumerate(targets, 1):
-            check_cancel()   # 同上：命中复用 / 映射的 continue 之前
-            # 进度放在循环前部，命中复用 / 失败的也计入，避免停在 99% 不动
-            if stage and throttle(stage, i, len(targets)):
-                progress(stage, i, len(targets), url[:80])
+        # 1) 串行分拣：树内已有 / 命中复用的先结算，其余进待下载列表
+        todo = []          # [(url, fetch_url)]
+        done_n = 0
+        for url in targets:
+            check_cancel()   # 命中复用 / 映射的 continue 之前
             # 仓库树内已有 → 直接映射，不重复下载
             local = resolve_repo_image_url(url, repo, tree_image_paths)
             if local:
                 image_map[url] = local
                 n_skip += 1
+                done_n += 1
+                if stage and throttle(stage, done_n, len(targets)):
+                    progress(stage, done_n, len(targets), url[:80])
                 continue
             key = f"ext:{url}"
             rel = index.get(key) if reuse else None
@@ -1829,27 +1860,54 @@ def download_body_images(
                 if dst.exists() and dst.stat().st_size > 0:
                     image_map[url] = rel
                     n_skip += 1
+                    done_n += 1
+                    if stage and throttle(stage, done_n, len(targets)):
+                        progress(stage, done_n, len(targets), url[:80])
                     continue
-            fetch_url = aliases.get(url) or url
-            try:
+            todo.append((url, aliases.get(url) or url))
+
+        # 2) 并行取字节（只取不写）；3) 主线程落盘
+        if todo:
+            def _fetch_body_image(pair):
+                url, fetch_url = pair
                 data, ctype = fetch_image_bytes(fetch_url, token, max_bytes)
+                return url, fetch_url, data, ctype
+
+            def _on_body_image(_idx, pair, result):
+                nonlocal n_new, n_fail, done_n
+                url = pair[0]
+                if result is None:
+                    n_fail += 1
+                    done_n += 1
+                    if stage and throttle(stage, done_n, len(targets)):
+                        progress(stage, done_n, len(targets), url[:80])
+                    return
+                url, fetch_url, data, ctype = result
                 if not data:
                     n_fail += 1
-                    continue
-                ext = guess_ext_from_url_ct(fetch_url, ctype) or guess_ext_from_url_ct(url, ctype) or sniff_image_ext(data) or ".png"
-                rel = body_image_rel(url, ext)
-                dst = assets_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(data)
-                index[key] = rel
-                image_map[url] = rel
-                n_new += 1
-                if not stage and n_new % 20 == 0:
+                else:
+                    ext = (guess_ext_from_url_ct(fetch_url, ctype)
+                           or guess_ext_from_url_ct(url, ctype)
+                           or sniff_image_ext(data) or ".png")
+                    rel = body_image_rel(url, ext)
+                    dst = assets_dir / rel
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(data)
+                        index[f"ext:{url}"] = rel
+                        image_map[url] = rel
+                        n_new += 1
+                    except Exception as e:  # noqa: BLE001
+                        n_fail += 1
+                        log(f"  [warn] 正文图片写盘失败 {url[:100]}: {e}")
+                done_n += 1
+                if stage and throttle(stage, done_n, len(targets)):
+                    progress(stage, done_n, len(targets), url[:80])
+                elif not stage and n_new and n_new % 20 == 0:
                     log(f"  正文图片: {n_new}")
-            except Exception as e:
-                n_fail += 1
-                hint = "（已尝试 GraphQL 别名）" if fetch_url != url else ""
-                log(f"  [warn] 正文图片失败 {url[:100]}{hint}: {e}")
+
+            parallel_map(_fetch_body_image, todo, what="正文图片",
+                         on_done=_on_body_image)
 
     finally:
         # 被中断时也要落盘：已下载的正文图下一轮才能命中复用
@@ -2882,6 +2940,13 @@ def export(args) -> Path:
     text_done = 0      # 本轮**已处理**的文本数（成功 / 失败 / 复用都计入，作为进度分子）
     text_reuse = 0
     skipped = 0
+    # --- 文件内容（并行） ---
+    #
+    # 与 Commit diff 段同样的三步式改造：先串行判定「谁要下载、谁命中缓存」，
+    # 再并行下载，最后串行落进 `contents`。这样做的原因是：
+    #   1. 判定要读 `prev_contents` / `prev_tree_sha`，并发读没问题，
+    #      但把判定与下载混在一起会让分母（text_targets）无法提前确定；
+    #   2. 落盘/写 dict 必须单线程，否则 `contents` 的写入顺序不确定。
     stage_begin("文件内容", len(text_targets))
     t_text = make_throttle(1)
     for t in tree_kept:
@@ -2901,39 +2966,64 @@ def export(args) -> Path:
             "sha": t.get("sha"),
             "url": t.get("url"),
         })
-        if args.include_contents and is_textish(path) and size <= args.max_file_bytes:
-            # blob sha 未变则复用（含 README）
-            if (
-                incremental
-                and path in prev_contents
-                and prev_tree_sha.get(path) == t.get("sha")
-            ):
-                contents[path] = prev_contents[path]
-                text_reuse += 1
-                text_done += 1
-                # 命中缓存也要计入进度，否则纯增量导出时该阶段纹丝不动
-                if t_text("文件内容", text_done, len(text_targets)):
-                    progress("文件内容", text_done, len(text_targets), f"{path}（缓存）")
-                continue
-            try:
-                raw, headers = http_get(t["url"], token, accept="application/vnd.github.raw")
-                if isinstance(raw, bytes):
-                    text = raw.decode("utf-8", errors="replace")
-                else:
-                    text = str(raw)
-                contents[path] = text
+
+    # 1) 串行分拣：命中缓存的直接进 contents，其余进待下载列表
+    download_targets = []
+    for t in tree_kept:
+        path = t.get("path") or ""
+        if t.get("type") != "blob":
+            continue
+        size = t.get("size") or 0
+        if not (args.include_contents and is_textish(path) and size <= args.max_file_bytes):
+            continue
+        if (
+            incremental
+            and path in prev_contents
+            and prev_tree_sha.get(path) == t.get("sha")
+        ):
+            contents[path] = prev_contents[path]
+            text_reuse += 1
+            continue
+        download_targets.append(t)
+    # 缓存命中的也算「已处理」，否则纯增量导出时该阶段纹丝不动
+    text_done = text_reuse
+    if text_reuse and t_text("文件内容", text_done, len(text_targets)):
+        progress("文件内容", text_done, len(text_targets), f"复用 {text_reuse} 个")
+
+    # 2) 并行下载（只拿数据，不写任何共享结构）
+    if download_targets:
+        def _fetch_text(t):
+            raw, _ = http_get(t["url"], token, accept="application/vnd.github.raw")
+            return raw
+
+        fetched_text: dict = {}
+
+        def _on_text(_idx, t, raw):
+            path = t.get("path") or ""
+            nonlocal text_done, text_count, skipped
+            if raw is not None:
+                text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                fetched_text[path] = text
                 text_count += 1
-                text_done += 1
-                if t_text("文件内容", text_done, len(text_targets)):
-                    progress("文件内容", text_done, len(text_targets), path)
-            except Exception as e:
-                # 失败也计入进度分子：否则该阶段（权重最高）会零上报、进度条停住
-                text_done += 1
+            else:
                 skipped += 1
-                log(f"  [warn] 读取 {path} 失败: {e}")
-                if t_text("文件内容", text_done, len(text_targets)):
-                    progress("文件内容", text_done, len(text_targets), f"{path}（失败）")
-        elif not is_textish(path) or size > args.max_file_bytes:
+            # 失败也计入进度分子：否则该阶段（权重最高）会零上报、进度条停住
+            text_done += 1
+            if t_text("文件内容", text_done, len(text_targets)):
+                progress("文件内容", text_done, len(text_targets),
+                         path if raw is not None else f"{path}（失败）")
+
+        parallel_map(_fetch_text, download_targets, what="文件内容",
+                     on_done=_on_text)
+        contents.update(fetched_text)
+
+    # 3) 统计被跳过的（二进制 / 超上限）
+    for t in tree_kept:
+        path = t.get("path") or ""
+        if t.get("type") != "blob":
+            continue
+        size = t.get("size") or 0
+        if not (args.include_contents and is_textish(path) and size <= args.max_file_bytes):
             skipped += 1
 
     files_meta.sort(key=lambda x: x["path"])
