@@ -852,9 +852,20 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
      （`viewer/js/app.js` 顶部）—— 只保留 `SAFE_TAGS` 内的排版标签与 `SAFE_ATTRS` 内的属性，
      丢弃全部 `on*` 事件属性、`style` 属性，以及 `javascript:` / `vbscript:` / `data:` /
      `blob:` / `file:` 协议（含用空白/控制字符混淆的写法）。
+     `SAFE_ATTRS` **不含 `id` / `name`**：正文节点不得冒用页面自身控件的标识（DOM clobbering）。
+     查看器自己的 16 个 id 都写在 `app.js` 的模板字符串里直接拼、不经本白名单，故不受影响；
+     代价是正文里手写的 `<a name="x">` 锚点失效（GitHub 正文的页内跳转用 `#user-content-*`，
+     本查看器本来就不生成这类锚点）。
    - 新增可渲染标签或属性时必须同步加进这两个白名单；**禁止**退回「黑名单只删
      script/iframe」的实现（旧实现正是这样漏掉了 `onclick` / `ontoggle` / `svg onload`）。
-   - 其它 `window.open` 出口（如右键「打开原图」）也必须校验协议，只放行 http(s)/file。
+   - **markdown 链接同样要过协议白名单**：`mdInline()` 里的 markdown 链接 / autolink / 裸 URL
+     三条路径统一走 `mdLink()`（`viewer/js/app.js`，唯一出口），由它调用 `safeUrl()` 判定；
+     不合法时**不生成链接**、只留已转义文本（留一个 `href` 为空的 `<a>` 会让右键菜单多出
+     「在新标签打开」的无效项）。`esc()` 只转义 `& < > "`，挡不住协议，**不能**当作这里的守卫。
+   - 因此 XSS 出口共有**三处**：正文原始 HTML（`sanitizeHtml`）、markdown 链接（`mdLink`）、
+     `window.open`（如右键「打开原图」，只放行 http(s)/file）。三处都必须校验协议。
+   - **标签颜色必须校验格式**：`labelHtml()` 把 label 的 `color` 拼进 `style` 属性，这条路径
+     **不经** `sanitizeHtml()`，故颜色值只认 `^[0-9a-fA-F]{6}$`，不合法回落 `6e7681`。
 3. **体积**：
    - 默认 GUI：80 PR / 80 Issue / 100 commits/轮 / 50 tags；
    - 单文件 >400KB 不缓存正文；

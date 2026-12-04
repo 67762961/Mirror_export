@@ -75,7 +75,13 @@
    * 渲染前必须净化：只保留排版类标签与安全属性，丢弃全部 on* 事件属性、
    * javascript:/vbscript:/data: 协议，以及 style 属性（最稳妥）。
    * 这是 AGENTS.md「所有从 GitHub 拉取的 HTML/文本在渲染前必须 esc() 或经受控的
-   * processRichHtml()」的落地点。 */
+   * processRichHtml()」的落地点**之一**。
+   *
+   * 正文的 XSS 出口共有三处，改任何一处都要同时确认另两处：
+   *   1) 原始 HTML 块 → sanitizeHtml()（本段）；
+   *   2) markdown 链接 → mdLink()（下面的 mdInline 段，走 safeUrl）；
+   *   3) window.open（右键「打开原图」）。
+   * 另外 labelHtml() 的颜色值直接拼进 style、不经本函数，由它自己校验 6 位 hex。 */
   const SAFE_TAGS = new Set([
     "a", "b", "strong", "i", "em", "u", "s", "del", "ins", "mark", "small", "sub", "sup",
     "code", "pre", "kbd", "samp", "var", "span", "div", "p", "br", "hr", "wbr",
