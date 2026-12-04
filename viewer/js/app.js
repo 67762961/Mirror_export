@@ -294,13 +294,10 @@
       return mdImgHtml(src, alt);
     });
     // markdown links
-    s = s.replace(/\[([^\]]+)\]\(\s*(&lt;[^&]+?&gt;|<[^>]+>|[^)\s]+)\s*\)/g, (_, label, href) => {
-      const h = mdHref(href);
-      return `<a href="${esc(h)}" class="md-link" data-md-href="${esc(h)}">${label}</a>`;
-    });
+    s = s.replace(/\[([^\]]+)\]\(\s*(&lt;[^&]+?&gt;|<[^>]+>|[^)\s]+)\s*\)/g, (_, label, href) => mdLink(href, label));
     // autolinks / bare urls → 同上
-    s = s.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_, u) => `<a href="${esc(u)}" class="md-link" data-md-href="${esc(u)}">${esc(u)}</a>`);
-    s = s.replace(/(^|[\s(])((?:https?:\/\/)[^\s<)]+)/g, (_, p, u) => `${p}<a href="${esc(u)}" class="md-link" data-md-href="${esc(u)}">${esc(u)}</a>`);
+    s = s.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_, u) => mdLink(u, esc(u)));
+    s = s.replace(/(^|[\s(])((?:https?:\/\/)[^\s<)]+)/g, (_, p, u) => p + mdLink(u, esc(u)));
     // issue refs (not in code)
     s = s.replace(/(^|[\s(])#(\d{1,7})\b/g, (_, p, n) => p + refHtml(n));
     // @mentions
@@ -324,6 +321,20 @@
       href = href.slice(1, -1).trim();
     }
     return href;
+  }
+
+  /* markdown 渲染里唯一的 <a> 出口。
+   * 为什么要有它：markdown 链接、autolink、裸 URL 三条路径原先各自拼 `<a href>`，
+   * 只用 esc()（只转义 & < > "），挡不住 javascript:/data:/vbscript: 这类协议——
+   * 正文来自被镜像仓库，属外部输入，等于把 XSS 出口留在了 sanitizeHtml() 之外。
+   * safeUrl() 是 sanitizeHtml() 过滤属性时用的同一个判定，这里复用而不是另写一套规则。
+   * 不合法时**不生成链接**、只返回已转义的文本：留一个 href 为空的 <a> 会让右键菜单
+   * 多出「在新标签打开」的无效项（与 sanitizeHtml 丢弃非法 href 的口径保持一致）。
+   * text 必须是已转义的字符串（mdInline 首行已整体 esc()）。 */
+  function mdLink(href, text) {
+    const h = mdHref(href);
+    if (!safeUrl(h)) return text;
+    return `<a href="${esc(h)}" class="md-link" data-md-href="${esc(h)}">${text}</a>`;
   }
 
   function decodeEntities(s) {
