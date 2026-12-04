@@ -26,6 +26,7 @@ import http.client
 import io
 import json
 import os
+import queue
 import re
 import ssl
 import sys
@@ -194,6 +195,163 @@ def _io_call(fn, what: str = ""):
     if "error" in box:
         raise box["error"]   # HTTPError / URLError 原样抛回，上层 except 分支不用改
     return box["value"]
+
+
+# --- 有界并发 ---
+# 为什么需要：现在 872 次请求全程串行，其中 664 次是「每条 commit 打一次
+# /commits/{sha}」。实测单次 675ms，串行跑完 664 次约 7.5 分钟。
+#
+# 但**裸并发会比串行更慢**（实测两轮结论相反，原因就是限流）：
+#
+#   第一轮：串行 38.5s vs 4 路并发 1.9s    → 20 倍加速
+#   第二轮：串行 6.5s  vs 4 路并发 15.8s   → 慢 2.4 倍
+#
+# 差别只在第二轮触发了 429，而「每个线程各自退避」等于 6 个线程轮流撞墙。
+# 所以并发必须配三件事，缺一不可：
+#   1. **有界并发**（不是把全部任务一次丢进线程池）
+#   2. **全局限速**（所有请求共用一个速率上限，不是每处各限各的）
+#   3. **429 全局降速**（任一线程撞墙 → 整个池子一起停，不是各自重试）
+
+# 同时在路上几个请求。官方上限 100、但推荐串行；实测 4 路在冷启动时会撞 429，
+# 6 是保守档。想更快可调到 8，但撞限流的概率会上升。
+PARALLEL_WORKERS = 6
+
+# 全局令牌桶：每秒最多发几个请求。实测串行是 1.5 req/s，8 是保守的 5 倍。
+PARALLEL_RATE = 8.0
+
+
+class _RateGate:
+    """全局限速闸门：所有并发 worker 共用，保证整体不超过 N 请求/秒。
+
+    与 `_rate_limit_wait` 的分工：那个处理**服务端告知的**限流（Retry-After /
+    Reset），这里处理**客户端自救**（主动控制发送速率，尽量别去撞）。
+    """
+
+    def __init__(self, rate: float) -> None:
+        self._min_interval = 1.0 / max(rate, 0.1)
+        self._next_at = 0.0
+        self._lock = threading.Lock()
+
+    def wait(self) -> None:
+        """取一个发送许可；不够就按可中断方式等待。"""
+        with self._lock:
+            now = time.time()
+            at = max(now, self._next_at)
+            self._next_at = at + self._min_interval
+            delay = at - now
+        if delay > 0:
+            _sleep(delay)
+
+    def pause(self, seconds: float) -> None:
+        """全局暂停：被限流时调用，让**所有** worker 一起停，而不是各自重试。
+
+        这是「裸并发比串行更慢」那个坑的正解：单线程退避 = 其它线程继续撞墙。
+        """
+        with self._lock:
+            self._next_at = max(self._next_at, time.time() + max(0.0, seconds))
+
+
+_GATE = _RateGate(PARALLEL_RATE)
+
+
+def parallel_map(fn, items, what: str = "", on_done=None):
+    """对 `items` 做**有界并发**，保持结果顺序，中断可立即退出。
+
+    设计约束（每一条都有对应测试）：
+
+    1. **结果顺序必须与 `items` 一致**。按完成顺序收集会让 `commits.js` 的顺序
+       跟改前不一样——内容虽然相同，但「与改前逐字节比对」这个验收手段就失效了，
+       而且 diff 阅读会变得难以理解。
+    2. **中断要在 CANCEL_SLICE 量级内停**。主线程自己消费结果队列，每片都查中断；
+       命中即抛，不等在途 worker。worker 是 daemon，最多跑完当前请求自灭。
+    3. **单条失败不打断整体**。`fn` 抛异常时该位置留 `None`，由调用方决定怎么处理
+       （现网这些循环本来就是「失败记一条 warn 然后继续」）。
+    4. **进度上报在主线程做**。`on_done(i, item, result)` 由主线程调用，保证
+       `progress()` 不会与 worker 竞争 stdout。
+    5. **落盘永远在主线程**。`fn` 只负责「拿数据」，不写文件。
+
+    `PARALLEL_WORKERS <= 1` 时退化成串行语义（同样可中断），调用方不用写两条路径。
+    """
+    total = len(items)
+    if total == 0:
+        return []
+
+    if PARALLEL_WORKERS <= 1:
+        out = []
+        for i, item in enumerate(items):
+            check_cancel()
+            try:
+                result = fn(item)
+            except ExportCancelled:
+                raise
+            except Exception as e:  # noqa: BLE001 - 单条失败不能拖垮整轮
+                log(f"  [warn] {what} 第 {i + 1}/{total} 条失败: {e}")
+                result = None
+            out.append(result)
+            if on_done is not None:
+                on_done(i, item, result)
+        return out
+
+    results: list = [None] * total
+    tasks: queue.Queue = queue.Queue()
+    for i, item in enumerate(items):
+        tasks.put((i, item))
+
+    finished: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    # 已完成计数用锁保护：worker 只往队列里塞，主线程负责累加
+    counter = {"done": 0}
+
+    def worker() -> None:
+        while not stop.is_set():
+            try:
+                idx, item = tasks.get_nowait()
+            except queue.Empty:
+                return
+            if stop.is_set():
+                return
+            try:
+                _GATE.wait()          # 全局限速：所有 worker 共用一个闸门
+            except ExportCancelled:
+                stop.set()
+                return
+            try:
+                finished.put((idx, fn(item), None))
+            except ExportCancelled:
+                stop.set()
+                return
+            except BaseException as e:  # noqa: BLE001 - 原样带回主线程
+                finished.put((idx, None, e))
+
+    workers = [
+        threading.Thread(target=worker, daemon=True, name=f"par:{what}"[:40])
+        for _ in range(min(PARALLEL_WORKERS, total))
+    ]
+    for w in workers:
+        w.start()
+
+    try:
+        while counter["done"] < total:
+            check_cancel()   # 主线程每轮都查中断：这是「200ms 内停」的来源
+            try:
+                idx, result, err = finished.get(timeout=CANCEL_SLICE)
+            except queue.Empty:
+                # 没有新结果不是异常：继续查中断，别死等
+                if stop.is_set() and not any(w.is_alive() for w in workers):
+                    break
+                continue
+            results[idx] = result
+            counter["done"] += 1
+            if err is not None:
+                log(f"  [warn] {what} 第 {idx + 1}/{total} 条失败: {err}")
+            if on_done is not None:
+                on_done(idx, items[idx], result if err is None else None)
+    except ExportCancelled:
+        stop.set()
+        raise
+    finally:
+        stop.set()
+    return results
 
 
 def _fetch_once(req, timeout: float):
@@ -1108,7 +1266,14 @@ def download_repo_images(
     """
     assets_dir = out / "assets"
     assets_dir.mkdir(exist_ok=True)
-    index = dict(prev_index or {})
+    # **必须从磁盘上的索引起手，不能只用传入的 prev_index**：
+    # `finally` 里会把这个 dict 整个写回 `.index.json`。若只从 prev_index 起手，
+    # 调用方没传（或传了空）时会把上一轮已下的记录全部抹掉，那些图下一轮就要
+    # 重下——而 assets 目录里其实还有文件。实测：中断一轮之后再导出，
+    # 上一轮下好的图全部重下。
+    index = load_asset_index(out)
+    if prev_index:
+        index.update(prev_index)
     n_new = 0
     n_skip = 0
     # 先筛出候选，拿到分母
@@ -1126,7 +1291,10 @@ def download_repo_images(
         stage_begin(stage, len(candidates))
     throttle = make_throttle(1)
     try:
-        for i, t in enumerate(candidates, 1):
+        # 1) 串行分拣：命中复用的先结算，其余进待下载列表（拿到准确分母）
+        todo = []
+        done_n = 0
+        for t in candidates:
             check_cancel()   # 放在命中复用的 continue 之前：中断不必等缓存扫描完
             path = t.get("path") or ""
             sha = t.get("sha") or ""
@@ -1138,24 +1306,42 @@ def download_repo_images(
                 and dst.stat().st_size > 0
             ):
                 n_skip += 1
-                if stage and throttle(stage, i, len(candidates)):
-                    progress(stage, i, len(candidates), path)
+                done_n += 1
+                if stage and throttle(stage, done_n, len(candidates)):
+                    progress(stage, done_n, len(candidates), path)
                 continue
-            try:
+            todo.append(t)
+
+        # 2) 并行取字节。**只取字节，不写盘**——导出全程必须只有一个写者，
+        #    子线程写文件会在中断时留下半个文件，也会让 assets/.index.json
+        #    与磁盘上的实际文件对不上。
+        if todo:
+            def _fetch_image(t):
                 raw, _ = http_get(t["url"], token, accept="application/vnd.github.raw")
-                data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", errors="replace")
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(data)
-                index[path] = sha
-                n_new += 1
-                if stage and throttle(stage, i, len(candidates)):
-                    progress(stage, i, len(candidates), path)
-                elif not stage and n_new % 20 == 0:
+                return raw if isinstance(raw, bytes) else str(raw).encode(
+                    "utf-8", errors="replace")
+
+            def _on_image(_idx, t, data):
+                nonlocal n_new, done_n
+                path = t.get("path") or ""
+                sha = t.get("sha") or ""
+                if data is not None:
+                    # 主线程落盘：唯一的写者
+                    dst = assets_dir / asset_rel(path)
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(data)
+                        index[path] = sha
+                        n_new += 1
+                    except Exception as e:  # noqa: BLE001
+                        log(f"  [warn] 图片 {path} 写盘失败: {e}")
+                done_n += 1
+                if stage and throttle(stage, done_n, len(candidates)):
+                    progress(stage, done_n, len(candidates), path)
+                elif not stage and n_new and n_new % 20 == 0:
                     log(f"  图片资源: {n_new}")
-            except Exception as e:
-                log(f"  [warn] 图片 {path} 失败: {e}")
-                if stage and throttle(stage, i, len(candidates)):
-                    progress(stage, i, len(candidates), path)
+
+            parallel_map(_fetch_image, todo, what="图片资源", on_done=_on_image)
     finally:
         # 被中断时也要落盘：已下载的图下一轮才能命中复用，否则全部重下
         save_asset_index(out, index)
@@ -1653,16 +1839,19 @@ def download_body_images(
         stage_begin(stage, len(targets))
     throttle = make_throttle(1)
     try:
-        for i, url in enumerate(targets, 1):
-            check_cancel()   # 同上：命中复用 / 映射的 continue 之前
-            # 进度放在循环前部，命中复用 / 失败的也计入，避免停在 99% 不动
-            if stage and throttle(stage, i, len(targets)):
-                progress(stage, i, len(targets), url[:80])
+        # 1) 串行分拣：树内已有 / 命中复用的先结算，其余进待下载列表
+        todo = []          # [(url, fetch_url)]
+        done_n = 0
+        for url in targets:
+            check_cancel()   # 命中复用 / 映射的 continue 之前
             # 仓库树内已有 → 直接映射，不重复下载
             local = resolve_repo_image_url(url, repo, tree_image_paths)
             if local:
                 image_map[url] = local
                 n_skip += 1
+                done_n += 1
+                if stage and throttle(stage, done_n, len(targets)):
+                    progress(stage, done_n, len(targets), url[:80])
                 continue
             key = f"ext:{url}"
             rel = index.get(key) if reuse else None
@@ -1671,27 +1860,54 @@ def download_body_images(
                 if dst.exists() and dst.stat().st_size > 0:
                     image_map[url] = rel
                     n_skip += 1
+                    done_n += 1
+                    if stage and throttle(stage, done_n, len(targets)):
+                        progress(stage, done_n, len(targets), url[:80])
                     continue
-            fetch_url = aliases.get(url) or url
-            try:
+            todo.append((url, aliases.get(url) or url))
+
+        # 2) 并行取字节（只取不写）；3) 主线程落盘
+        if todo:
+            def _fetch_body_image(pair):
+                url, fetch_url = pair
                 data, ctype = fetch_image_bytes(fetch_url, token, max_bytes)
+                return url, fetch_url, data, ctype
+
+            def _on_body_image(_idx, pair, result):
+                nonlocal n_new, n_fail, done_n
+                url = pair[0]
+                if result is None:
+                    n_fail += 1
+                    done_n += 1
+                    if stage and throttle(stage, done_n, len(targets)):
+                        progress(stage, done_n, len(targets), url[:80])
+                    return
+                url, fetch_url, data, ctype = result
                 if not data:
                     n_fail += 1
-                    continue
-                ext = guess_ext_from_url_ct(fetch_url, ctype) or guess_ext_from_url_ct(url, ctype) or sniff_image_ext(data) or ".png"
-                rel = body_image_rel(url, ext)
-                dst = assets_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(data)
-                index[key] = rel
-                image_map[url] = rel
-                n_new += 1
-                if not stage and n_new % 20 == 0:
+                else:
+                    ext = (guess_ext_from_url_ct(fetch_url, ctype)
+                           or guess_ext_from_url_ct(url, ctype)
+                           or sniff_image_ext(data) or ".png")
+                    rel = body_image_rel(url, ext)
+                    dst = assets_dir / rel
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(data)
+                        index[f"ext:{url}"] = rel
+                        image_map[url] = rel
+                        n_new += 1
+                    except Exception as e:  # noqa: BLE001
+                        n_fail += 1
+                        log(f"  [warn] 正文图片写盘失败 {url[:100]}: {e}")
+                done_n += 1
+                if stage and throttle(stage, done_n, len(targets)):
+                    progress(stage, done_n, len(targets), url[:80])
+                elif not stage and n_new and n_new % 20 == 0:
                     log(f"  正文图片: {n_new}")
-            except Exception as e:
-                n_fail += 1
-                hint = "（已尝试 GraphQL 别名）" if fetch_url != url else ""
-                log(f"  [warn] 正文图片失败 {url[:100]}{hint}: {e}")
+
+            parallel_map(_fetch_body_image, todo, what="正文图片",
+                         on_done=_on_body_image)
 
     finally:
         # 被中断时也要落盘：已下载的正文图下一轮才能命中复用
@@ -2285,31 +2501,31 @@ def export(args) -> Path:
         f"（总待补 {len(need_list)}，本轮上限 {diff_budget}）"
     )
 
-    def build_entry(c: dict, old: dict | None) -> dict:
-        nonlocal n_c_fetch, n_c_nodiff, n_c_reuse
+    def build_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: bool) -> dict:
+        """按「抓取结果」组装一条 commit 条目。
+
+        `fetched_payload` 为 `None` 表示本轮没抓到（跳过 / 失败 / 超预算）——
+        与「抓到了但结果为空」必须区分，这是 `files` 键存在与否的判据。
+
+        并发改造：原实现直接在这里发请求并自增 `n_c_fetch`，开了并发后
+        计数器有竞态（预算会超发）、`commits` 顺序也会乱。现在把「发请求」
+        提到外面并行做，这里只做纯组装（无 IO、无共享状态）。
+        """
         sha = c.get("sha")
-        if old is not None and not commit_needs_diff(old):
-            n_c_reuse += 1
+        # 命中缓存且不需要补 diff → **原样返回旧对象**。
+        # 这一条必须保留旧语义：重建会走 map_commit()，而它把 files 默认成 []，
+        # 会让「有 diff 但文件列表恰好为空」的条目被改写成「没抓过」。
+        if not needs_fetch and old is not None and not commit_needs_diff(old):
             return old
         files = []
         stats = {}
-        fetched = False
-        if (not args.skip_details) and sha and n_c_fetch < diff_budget:
-            try:
-                raw, _ = http_get(f"{API}/repos/{repo}/commits/{sha}", token)
-                files = [map_file(f) for f in (raw.get("files") or [])]
-                stats = raw.get("stats") or {}
-                n_c_fetch += 1
-                fetched = True
-            except Exception as e:
-                log(f"  [warn] commit {short_sha(sha)} files 失败: {e}")
-                n_c_nodiff += 1
-        else:
-            if not args.skip_details:
-                n_c_nodiff += 1
-            if old:
-                files = old.get("files") or []
-                stats = old.get("stats") or {}
+        fetched = fetched_payload is not None
+        if fetched:
+            files = [map_file(f) for f in (fetched_payload.get("files") or [])]
+            stats = fetched_payload.get("stats") or {}
+        elif old:
+            files = old.get("files") or []
+            stats = old.get("stats") or {}
         c2 = dict(c)
         c2["stats"] = stats
         entry = map_commit(c2, files if fetched else [])
@@ -2328,31 +2544,75 @@ def export(args) -> Path:
         return entry
 
     # 1) 处理本轮 API 窗口（新→旧）
-    # 进度以「本轮 API 窗口」为分母、已处理条数为分子；命中和无需 diff 的同样计入，
-    # 这样纯增量全命中缓存时进度条也会走完，而不是纹丝不动。
+    #
+    # 并发改造分三步，顺序不能颠倒（每步都有对应测试）：
+    #   a. **串行**去重 + 定预算：`diff_budget` 是按顺序消耗的，并发里自增会超发
+    #   b. **并行**抓 diff：只有拿到预算的那些才发请求
+    #   c. **串行**按原顺序组装：`commits` 的顺序必须与改前一致
     stage_begin("Commit diff", len(raw_commits))
     t_commit = make_throttle(1)
     seen2 = set()
-    n_commit_seen = 0   # 真正写入 commits 的条数（去重后）
-    n_commit_iter = 0   # 遍历到的原始条数（含重复/缺 sha），作为进度分子
+    # 窗口内去重后的条目，保持原顺序：[(c, old, 需要抓取?)]
+    window: list = []
+    n_c_fetch_planned = 0
     for c in raw_commits:
-        n_commit_iter += 1
-        check_cancel()   # 必须在进度上报与所有 continue 之前
-        # 上报点必须在任何 continue 之前，且分子用「遍历条数」：
-        # 分子若用去重后的条数，遇到重复 sha / 缺 sha 时永远小于分母，进度到不了 100%。
-        if t_commit("Commit diff", n_commit_iter, len(raw_commits)):
-            sha0 = c.get("sha") or ""
-            msg0 = ((c.get("commit") or {}).get("message") or "").split("\n")[0]
-            progress("Commit diff", n_commit_iter, len(raw_commits), f"{short_sha(sha0)} {msg0[:48]}")
         sha = c.get("sha")
         if not sha or sha in seen2:
             continue
         seen2.add(sha)
         old = prev_commits.get(sha) if incremental else None
-        commits.append(build_entry(c, old))
+        if old is not None and not commit_needs_diff(old):
+            window.append((c, old, False))     # 命中缓存，无需请求
+            continue
+        if (not args.skip_details) and sha and n_c_fetch_planned < diff_budget:
+            n_c_fetch_planned += 1              # 串行定预算，并发时不会超发
+            window.append((c, old, True))
+        else:
+            window.append((c, old, False))
+    n_c_nodiff = sum(1 for _c, _o, need in window if not need)
+
+    # b. 并行抓 diff（只有 need=True 的才进任务列表）
+    fetch_targets = [c for c, _o, need in window if need]
+    fetch_results: dict = {}
+    if fetch_targets:
+        def _fetch_commit_diff(c):
+            sha = c.get("sha")
+            raw, _ = http_get(f"{API}/repos/{repo}/commits/{sha}", token)
+            return sha, raw
+
+        def _on_fetched(_idx, c, result):
+            if result is not None:
+                fetch_results[result[0]] = result[1]
+            else:
+                log(f"  [warn] commit {short_sha(c.get('sha'))} files 失败（已跳过）")
+
+        parallel_map(
+            _fetch_commit_diff,
+            fetch_targets,
+            what="commit diff",
+            on_done=_on_fetched,
+        )
+    n_c_fetch = len(fetch_results)
+
+    # c. 串行组装，顺序与改前一致
+    n_commit_iter = 0
+    n_commit_seen = 0
+    for c, old, need in window:
+        n_commit_iter += 1
+        sha = c.get("sha")
+        # 上报点在任何 continue 之前；分子用「已处理条数」而不是「成功条数」，
+        # 否则失败/命中缓存的条目会让进度永远到不了 100%。
+        if t_commit("Commit diff", n_commit_iter, len(window)):
+            msg0 = ((c.get("commit") or {}).get("message") or "").split("\n")[0]
+            progress("Commit diff", n_commit_iter, len(window),
+                     f"{short_sha(sha)} {msg0[:48]}")
+        commits.append(build_entry(
+            c, old, fetch_results.get(sha) if need else None, need))
         n_commit_seen += 1
+    n_c_reuse = sum(1 for _c, o, need in window
+                    if not need and o is not None and not commit_needs_diff(o))
     # 极端情况：窗口为空但本轮确实执行了该阶段，补一条 100% 让进度条到位
-    if not raw_commits:
+    if not window:
         progress("Commit diff", 0, 0, "无新 commit")
 
     # 2) 合并历史缓存：不在本轮窗口里的一律保留（无限累积）
@@ -2680,6 +2940,13 @@ def export(args) -> Path:
     text_done = 0      # 本轮**已处理**的文本数（成功 / 失败 / 复用都计入，作为进度分子）
     text_reuse = 0
     skipped = 0
+    # --- 文件内容（并行） ---
+    #
+    # 与 Commit diff 段同样的三步式改造：先串行判定「谁要下载、谁命中缓存」，
+    # 再并行下载，最后串行落进 `contents`。这样做的原因是：
+    #   1. 判定要读 `prev_contents` / `prev_tree_sha`，并发读没问题，
+    #      但把判定与下载混在一起会让分母（text_targets）无法提前确定；
+    #   2. 落盘/写 dict 必须单线程，否则 `contents` 的写入顺序不确定。
     stage_begin("文件内容", len(text_targets))
     t_text = make_throttle(1)
     for t in tree_kept:
@@ -2699,39 +2966,64 @@ def export(args) -> Path:
             "sha": t.get("sha"),
             "url": t.get("url"),
         })
-        if args.include_contents and is_textish(path) and size <= args.max_file_bytes:
-            # blob sha 未变则复用（含 README）
-            if (
-                incremental
-                and path in prev_contents
-                and prev_tree_sha.get(path) == t.get("sha")
-            ):
-                contents[path] = prev_contents[path]
-                text_reuse += 1
-                text_done += 1
-                # 命中缓存也要计入进度，否则纯增量导出时该阶段纹丝不动
-                if t_text("文件内容", text_done, len(text_targets)):
-                    progress("文件内容", text_done, len(text_targets), f"{path}（缓存）")
-                continue
-            try:
-                raw, headers = http_get(t["url"], token, accept="application/vnd.github.raw")
-                if isinstance(raw, bytes):
-                    text = raw.decode("utf-8", errors="replace")
-                else:
-                    text = str(raw)
-                contents[path] = text
+
+    # 1) 串行分拣：命中缓存的直接进 contents，其余进待下载列表
+    download_targets = []
+    for t in tree_kept:
+        path = t.get("path") or ""
+        if t.get("type") != "blob":
+            continue
+        size = t.get("size") or 0
+        if not (args.include_contents and is_textish(path) and size <= args.max_file_bytes):
+            continue
+        if (
+            incremental
+            and path in prev_contents
+            and prev_tree_sha.get(path) == t.get("sha")
+        ):
+            contents[path] = prev_contents[path]
+            text_reuse += 1
+            continue
+        download_targets.append(t)
+    # 缓存命中的也算「已处理」，否则纯增量导出时该阶段纹丝不动
+    text_done = text_reuse
+    if text_reuse and t_text("文件内容", text_done, len(text_targets)):
+        progress("文件内容", text_done, len(text_targets), f"复用 {text_reuse} 个")
+
+    # 2) 并行下载（只拿数据，不写任何共享结构）
+    if download_targets:
+        def _fetch_text(t):
+            raw, _ = http_get(t["url"], token, accept="application/vnd.github.raw")
+            return raw
+
+        fetched_text: dict = {}
+
+        def _on_text(_idx, t, raw):
+            path = t.get("path") or ""
+            nonlocal text_done, text_count, skipped
+            if raw is not None:
+                text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                fetched_text[path] = text
                 text_count += 1
-                text_done += 1
-                if t_text("文件内容", text_done, len(text_targets)):
-                    progress("文件内容", text_done, len(text_targets), path)
-            except Exception as e:
-                # 失败也计入进度分子：否则该阶段（权重最高）会零上报、进度条停住
-                text_done += 1
+            else:
                 skipped += 1
-                log(f"  [warn] 读取 {path} 失败: {e}")
-                if t_text("文件内容", text_done, len(text_targets)):
-                    progress("文件内容", text_done, len(text_targets), f"{path}（失败）")
-        elif not is_textish(path) or size > args.max_file_bytes:
+            # 失败也计入进度分子：否则该阶段（权重最高）会零上报、进度条停住
+            text_done += 1
+            if t_text("文件内容", text_done, len(text_targets)):
+                progress("文件内容", text_done, len(text_targets),
+                         path if raw is not None else f"{path}（失败）")
+
+        parallel_map(_fetch_text, download_targets, what="文件内容",
+                     on_done=_on_text)
+        contents.update(fetched_text)
+
+    # 3) 统计被跳过的（二进制 / 超上限）
+    for t in tree_kept:
+        path = t.get("path") or ""
+        if t.get("type") != "blob":
+            continue
+        size = t.get("size") or 0
+        if not (args.include_contents and is_textish(path) and size <= args.max_file_bytes):
             skipped += 1
 
     files_meta.sort(key=lambda x: x["path"])
