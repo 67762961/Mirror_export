@@ -85,9 +85,14 @@
     "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption", "colgroup", "col",
     "img", "picture", "source",
   ]);
-  // 允许保留的属性（其余一律丢弃；on* 由前缀规则单独拦）
+  // 允许保留的属性（其余一律丢弃；on* 由前缀规则单独拦）。
+  // 不含 id / name：正文 HTML 来自被镜像仓库，属外部输入，保留标识属性等于把
+  // 「用正文节点冒充页面自身控件」这条路留着（DOM clobbering）。查看器自身的 16 个 id
+  // 全在下面模板字符串里直接拼，不经本白名单，所以去掉不影响任何交互。
+  // 代价：正文里手写的 `<a name="x">` 锚点会失效——GitHub 正文的页内跳转用的是
+  // `#user-content-*`，本查看器本来就不生成这类锚点，实测 6 个真实镜像包零影响。
   const SAFE_ATTRS = new Set([
-    "href", "src", "alt", "title", "class", "id", "name", "width", "height",
+    "href", "src", "alt", "title", "class", "width", "height",
     "align", "valign", "colspan", "rowspan", "span", "start", "reversed", "type",
     "checked", "disabled", "open", "lang", "dir", "datetime", "cite",
     "data-full-src", "data-lang", "loading",
@@ -828,7 +833,10 @@
     if (!labels || !labels.length) return "";
     return labels
       .map((l) => {
-        const c = l.color || "6e7681";
+        // 颜色只认 6 位 hex：它会原样拼进 style 属性，而这条路径不经 sanitizeHtml()，
+        // 不做格式校验就等于允许 `red;background:url(https://evil/x)` 这类 CSS 注入。
+        // 不合法回落默认灰（与原先 `l.color || "6e7681"` 的观感一致）。
+        const c = /^[0-9a-fA-F]{6}$/.test(String((l && l.color) || "")) ? l.color : "6e7681";
         const r = parseInt(c.slice(0, 2), 16);
         const g = parseInt(c.slice(2, 4), 16);
         const b = parseInt(c.slice(4, 6), 16);
