@@ -2260,6 +2260,81 @@ def issue_reuse_ok(old: dict | None, item: dict, incremental: bool, skip_details
     )
 
 
+# --- commit diff 增量判据（PR③ 从 export() 的闭包里提出来，与上面 *_reuse_ok 同一风格） ---
+
+
+def commit_needs_diff(old: dict | None, skip_details: bool = False) -> bool:
+    """该 commit 是否还需要（重新）抓取文件 diff。
+
+    关键：必须区分「抓取失败 / 超出预算」与「抓到了，结果就是空」。
+    旧实现只看 ``"files" in old``，而失败路径同样会写出 ``files: []``，
+    于是失败被永久固化成「已完成」，之后调大 --max-commit-diffs 也补不回来。
+    现在只有「明确标记过 has_diff」或「手里有非空文件列表」才算完成。
+
+    **这里是唯一一份判据实现**：`export()` 与 `plan_commit_diffs()` 都复用它，
+    `tests/test_commit_diff_parallel.py` 也直接测它。判据埋在闭包里时测试只能
+    复刻一遍逻辑，复刻体与真实循环漂移时照样绿（PR③ 修的就是这个）。
+    """
+    if skip_details:
+        return False
+    if old is None:
+        return True
+    if old.get("has_diff") or old.get("files"):
+        return False
+    # 既无 files 键、又没标记 has_diff（含 files 为空）→ 上轮没真正抓到，本轮重试
+    return True
+
+
+def has_diff_done(old: dict | None) -> bool:
+    if not old:
+        return False
+    return bool(old.get("has_diff") or old.get("files"))
+
+
+def build_commit_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: bool,
+                       skip_details: bool = False) -> dict:
+    """按「抓取结果」组装一条 commit 条目。
+
+    `fetched_payload` 为 `None` 表示本轮没抓到（跳过 / 失败 / 超预算）——
+    与「抓到了但结果为空」必须区分，这是 `files` 键存在与否的判据。
+
+    并发改造：原实现直接在这里发请求并自增 `n_c_fetch`，开了并发后
+    计数器有竞态（预算会超发）、`commits` 顺序也会乱。现在把「发请求」
+    提到外面并行做，这里只做纯组装（无 IO、无共享状态）。
+    """
+    sha = c.get("sha")
+    # 命中缓存且不需要补 diff → **原样返回旧对象**。
+    # 这一条必须保留旧语义：重建会走 map_commit()，而它把 files 默认成 []，
+    # 会让「有 diff 但文件列表恰好为空」的条目被改写成「没抓过」。
+    if not needs_fetch and old is not None and not commit_needs_diff(old, skip_details):
+        return old
+    files = []
+    stats = {}
+    fetched = fetched_payload is not None
+    if fetched:
+        files = [map_file(f) for f in (fetched_payload.get("files") or [])]
+        stats = fetched_payload.get("stats") or {}
+    elif old:
+        files = old.get("files") or []
+        stats = old.get("stats") or {}
+    c2 = dict(c)
+    c2["stats"] = stats
+    entry = map_commit(c2, files if fetched else [])
+    entry["has_diff"] = bool(fetched) or has_diff_done(old)
+    if not fetched and old:
+        if old.get("files") is not None:
+            entry["files"] = old.get("files") or []
+        if old.get("stats"):
+            entry["stats"] = old.get("stats") or {}
+        if has_diff_done(old):
+            entry["has_diff"] = True
+    # 本轮没真正抓到（失败 / 超预算）且缓存里也没有 → 删掉 files 键，
+    # 让「files 键存在」严格表示「已拿到确定结果」，失败条目下轮才会被重试。
+    if not fetched and not has_diff_done(old):
+        entry.pop("files", None)
+    return entry
+
+
 def export(args) -> Path:
     # 每轮导出都必须重置进度状态：GUI 在同一进程内连续导出多个组合时，
     # 上一轮遗留的 overall=100 会让新一轮首帧直接显示 100%（见 reset_progress）。
@@ -2488,28 +2563,6 @@ def export(args) -> Path:
     n_c_nodiff = 0
     commits = []
 
-    def commit_needs_diff(old: dict | None) -> bool:
-        """该 commit 是否还需要（重新）抓取文件 diff。
-
-        关键：必须区分「抓取失败 / 超出预算」与「抓到了，结果就是空」。
-        旧实现只看 ``"files" in old``，而失败路径同样会写出 ``files: []``，
-        于是失败被永久固化成「已完成」，之后调大 --max-commit-diffs 也补不回来。
-        现在只有「明确标记过 has_diff」或「手里有非空文件列表」才算完成。
-        """
-        if args.skip_details:
-            return False
-        if old is None:
-            return True
-        if old.get("has_diff") or old.get("files"):
-            return False
-        # 既无 files 键、又没标记 has_diff（含 files 为空）→ 上轮没真正抓到，本轮重试
-        return True
-
-    def has_diff_done(old: dict | None) -> bool:
-        if not old:
-            return False
-        return bool(old.get("has_diff") or old.get("files"))
-
     # 本轮待补 diff：先「窗口内新出现的」，再「历史缓存里仍缺的」
     need_list = []
     seen = set()
@@ -2519,14 +2572,14 @@ def export(args) -> Path:
             continue
         seen.add(sha)
         old = prev_commits.get(sha) if incremental else None
-        if old is not None and not commit_needs_diff(old):
+        if old is not None and not commit_needs_diff(old, args.skip_details):
             continue
         need_list.append(c)
     # 历史中仍无 diff 的（更旧的）
     if incremental and not args.skip_details:
         hist_missing = [
             old for sha, old in prev_commits.items()
-            if sha and sha not in api_shas and commit_needs_diff(old)
+            if sha and sha not in api_shas and commit_needs_diff(old, args.skip_details)
         ]
         # 按时间新→旧
         hist_missing.sort(
@@ -2540,48 +2593,6 @@ def export(args) -> Path:
         f"  缓存已有 {len(prev_commits)} 条 · 本轮 API 窗口 {len(raw_commits)} · 待补 diff {need_diff_n}"
         f"（总待补 {len(need_list)}，本轮上限 {diff_budget}）"
     )
-
-    def build_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: bool) -> dict:
-        """按「抓取结果」组装一条 commit 条目。
-
-        `fetched_payload` 为 `None` 表示本轮没抓到（跳过 / 失败 / 超预算）——
-        与「抓到了但结果为空」必须区分，这是 `files` 键存在与否的判据。
-
-        并发改造：原实现直接在这里发请求并自增 `n_c_fetch`，开了并发后
-        计数器有竞态（预算会超发）、`commits` 顺序也会乱。现在把「发请求」
-        提到外面并行做，这里只做纯组装（无 IO、无共享状态）。
-        """
-        sha = c.get("sha")
-        # 命中缓存且不需要补 diff → **原样返回旧对象**。
-        # 这一条必须保留旧语义：重建会走 map_commit()，而它把 files 默认成 []，
-        # 会让「有 diff 但文件列表恰好为空」的条目被改写成「没抓过」。
-        if not needs_fetch and old is not None and not commit_needs_diff(old):
-            return old
-        files = []
-        stats = {}
-        fetched = fetched_payload is not None
-        if fetched:
-            files = [map_file(f) for f in (fetched_payload.get("files") or [])]
-            stats = fetched_payload.get("stats") or {}
-        elif old:
-            files = old.get("files") or []
-            stats = old.get("stats") or {}
-        c2 = dict(c)
-        c2["stats"] = stats
-        entry = map_commit(c2, files if fetched else [])
-        entry["has_diff"] = bool(fetched) or has_diff_done(old)
-        if not fetched and old:
-            if old.get("files") is not None:
-                entry["files"] = old.get("files") or []
-            if old.get("stats"):
-                entry["stats"] = old.get("stats") or {}
-            if has_diff_done(old):
-                entry["has_diff"] = True
-        # 本轮没真正抓到（失败 / 超预算）且缓存里也没有 → 删掉 files 键，
-        # 让「files 键存在」严格表示「已拿到确定结果」，失败条目下轮才会被重试。
-        if not fetched and not has_diff_done(old):
-            entry.pop("files", None)
-        return entry
 
     # 1) 处理本轮 API 窗口（新→旧）
     #
@@ -2601,7 +2612,7 @@ def export(args) -> Path:
             continue
         seen2.add(sha)
         old = prev_commits.get(sha) if incremental else None
-        if old is not None and not commit_needs_diff(old):
+        if old is not None and not commit_needs_diff(old, args.skip_details):
             window.append((c, old, False))     # 命中缓存，无需请求
             continue
         if (not args.skip_details) and sha and n_c_fetch_planned < diff_budget:
@@ -2646,11 +2657,13 @@ def export(args) -> Path:
             msg0 = ((c.get("commit") or {}).get("message") or "").split("\n")[0]
             progress("Commit diff", n_commit_iter, len(window),
                      f"{short_sha(sha)} {msg0[:48]}")
-        commits.append(build_entry(
-            c, old, fetch_results.get(sha) if need else None, need))
+        commits.append(build_commit_entry(
+            c, old, fetch_results.get(sha) if need else None, need,
+            skip_details=args.skip_details))
         n_commit_seen += 1
     n_c_reuse = sum(1 for _c, o, need in window
-                    if not need and o is not None and not commit_needs_diff(o))
+                    if not need and o is not None
+                    and not commit_needs_diff(o, args.skip_details))
     # 极端情况：窗口为空但本轮确实执行了该阶段，补一条 100% 让进度条到位
     if not window:
         progress("Commit diff", 0, 0, "无新 commit")
