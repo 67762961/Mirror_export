@@ -996,19 +996,29 @@ def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
     compare 的 `commits[]` 不含 merge 的**两侧**全量，但对「本地 tip → 远端 HEAD」
     这条主干线足够。
 
-    返回 {missing, missing_count, truncated, ahead_by, status}；
+    返回 {missing, missing_count, truncated, capped, cap, ahead_by, status}；
     出错时 `error` 字段带上原因，调用方据此把该项记成 unknown。
+
+    两种「不全」必须分开（它们给用户的信息完全不同）：
+
+    - ``capped``：翻到**单次比对上限**（``COMPARE_MAX_PAGES × COMPARE_PER_PAGE``）
+      还没翻完 —— 真实缺口**可能更多**，报告不能说「正好 500 条」；
+    - ``MISSING_KEEP`` 展示裁剪：清单只列前 50 条，但总数是准的。
+
+    ``truncated`` 是两者的**总开关**（这份清单不完整），保留它是为了不改变
+    ``apply_diffs`` 既有的读法。
     """
     if not base_sha or not head_ref:
-        return {"missing": [], "missing_count": 0, "truncated": False, "error": "缺少比对基准"}
+        return {"missing": [], "missing_count": 0, "truncated": False,
+                "capped": False, "error": "缺少比对基准"}
     if base_sha == head_ref:
-        return {"missing": [], "missing_count": 0, "truncated": False, "ahead_by": 0,
-                "status": "identical"}
+        return {"missing": [], "missing_count": 0, "truncated": False, "capped": False,
+                "ahead_by": 0, "status": "identical"}
     collected: list = []
     total = None
     ahead = None
     state = None
-    truncated = False
+    capped = False
     for page in range(1, COMPARE_MAX_PAGES + 1):
         url = (f"{ex.API}/repos/{repo}/compare/"
                f"{urllib.parse.quote(base_sha)}...{urllib.parse.quote(head_ref)}"
@@ -1016,8 +1026,14 @@ def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
         try:
             raw, _ = ex.http_get(url, token)
         except Exception as e:  # noqa: BLE001 - 单项失败不影响其它条目
-            return {"missing": collected, "missing_count": total if total is not None else len(collected),
-                    "truncated": True, "error": str(e)}
+            # 这里也置 `capped=True`，但它的语义是「没翻完」而不是「达页上限」。
+            # 当前不会被文案读到（apply_diffs 的 error 分支优先，且要求 not missing），
+            # 只为让 truncated 为真。**若将来放宽 error 分支，必须先把这两个
+            # 语义拆成不同字段**，否则报告会同时出现「比对失败」和「已达比对上限」。
+            return {"missing": collected,
+                    "missing_count": total if total is not None else len(collected),
+                    "truncated": True, "capped": True,
+                    "cap": COMPARE_PER_PAGE * COMPARE_MAX_PAGES, "error": str(e)}
         batch = [c for c in (raw.get("commits") or []) if isinstance(c, dict)]
         if total is None:
             total = raw.get("total_commits")
@@ -1028,6 +1044,11 @@ def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
             break
         if total is not None and len(collected) >= total:
             break
+    else:
+        # for 循环自然耗尽 = 每一页都满、还没被 break 掉 = 达单次比对上限。
+        # 以前这里什么都不做，于是 total 缺失时 declared == len(missing)，
+        # 下面那条 `len(missing) < declared` 恒假 → 静默少报（P1-5）。
+        capped = True
     # 去重（compare 分页偶尔在边界上重复一条）
     seen: set = set()
     missing = []
@@ -1036,12 +1057,13 @@ def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
             seen.add(sha)
             missing.append(sha)
     declared = total if isinstance(total, int) else len(missing)
-    if len(missing) < declared:
-        truncated = True
+    truncated = capped or len(missing) < declared
     return {
         "missing": missing,
         "missing_count": declared,
         "truncated": truncated,
+        "capped": capped,
+        "cap": COMPARE_PER_PAGE * COMPARE_MAX_PAGES,
         "ahead_by": ahead,
         "status": state,
     }
@@ -1129,8 +1151,16 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
         missing = commit_diff["missing"]
         total = commit_diff.get("missing_count") or len(missing)
         reason = f"远端比本地多 {total} 条提交"
-        if commit_diff.get("truncated"):
-            reason += "（只列出前 %d 条）" % min(len(missing), MISSING_KEEP)
+        # 两种「不全」分开说，但合并进同一个括号（两个相邻括号读起来很碎）：
+        #   capped   = 翻到单次比对上限，真实缺口**可能更多**；
+        #   展示裁剪 = 清单只列前 N 条，但总数是准的。
+        notes = []
+        if commit_diff.get("capped"):
+            notes.append(f"已达单次比对上限 {commit_diff.get('cap')} 条，实际缺口可能更多")
+        if len(missing) > MISSING_KEEP:
+            notes.append(f"清单只列出前 {MISSING_KEEP} 条")
+        if notes:
+            reason += "（" + "；".join(notes) + "）"
         items["commits"] = _item(
             "commits", local=cur["local"] if cur else facts["counts"]["commits"],
             remote=cur.get("remote") if cur else None,
