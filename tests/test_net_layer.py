@@ -143,6 +143,20 @@ class GzipDecodeTest(unittest.TestCase):
         body = b'{"a": 1}'
         self.assertEqual(ex._gzip_decode(body, {"Content-Encoding": "gzip"}), body)
 
+    def test_corrupt_deflate_stream_falls_back_to_raw(self):
+        """结构损坏的 deflate 流抛 `zlib.error`，同样要按明文回退。
+
+        关键点：`zlib.error` 的 MRO 里**没有** `OSError`，只接
+        `(OSError, EOFError)` 会漏掉它，异常随即穿过 `http_get` 的三层 except。
+        """
+        body = b"\x1f\x8b\x08\x00" + b"\x00" * 40
+        self.assertEqual(ex._gzip_decode(body, {"Content-Encoding": "gzip"}), body)
+
+    def test_truncated_gzip_stream_falls_back_to_raw(self):
+        """合法 gzip 流被截断（`EOFError`）也要回退，不是抛。"""
+        body = gzip.compress(b"hello world")[:10]
+        self.assertEqual(ex._gzip_decode(body, {"Content-Encoding": "gzip"}), body)
+
     def test_empty_body_is_safe(self):
         self.assertEqual(ex._gzip_decode(b"", {"Content-Encoding": "gzip"}), b"")
 
@@ -175,6 +189,24 @@ class GzipSuccessPathTest(unittest.TestCase):
             "https://api.github.com/repos/x/y/contents/a.txt", "t",
             accept="application/vnd.github.raw")
         self.assertEqual(body.decode("utf-8"), "文件内容")
+
+    def test_http_get_survives_corrupt_gzip_body(self):
+        """坏流不能让 `http_get` 抛 `zlib.error`（那会打死整轮导出）。
+
+        用 text/plain 而非 application/json：回退成明文后 `json.loads` 仍会炸，
+        那是刻意的暴露点，不归 `_gzip_decode` 管。
+        """
+        body = b"\x1f\x8b\x08\x00" + b"\x00" * 40
+        fake = _CaptureUrlopen(body, {
+            "Content-Type": "text/plain",
+            "Content-Encoding": "gzip",
+            "X-RateLimit-Remaining": "5000",
+        })
+        _patch_urlopen(self, fake)
+        got, _ = ex.http_get(
+            "https://api.github.com/repos/x/y/contents/a.txt", "t",
+            accept="application/vnd.github.raw")
+        self.assertEqual(got, body)
 
     def test_graphql_post_parses_gzipped_json(self):
         payload = {"data": {"repository": {"name": "x"}}}
@@ -215,6 +247,30 @@ class GzipErrorPathTest(unittest.TestCase):
         # 解压成功 → 能看到明文 JSON，而不是 b'\x1f\x8b...' 或乱码
         self.assertIn("rate limit exceeded", msg)
         self.assertNotIn("\\x1f\\x8b", msg)
+
+    def test_corrupt_gzip_error_body_keeps_hint(self):
+        """错误正文是损坏 gzip：既不能抛 `zlib.error`，也不能顶掉 `_http_error_hint`。"""
+        import urllib.error
+
+        body = b"\x1f\x8b\x08\x00" + b"\x00" * 40
+
+        class _ErrResp:
+            def read(self):
+                return body
+
+        err = urllib.error.HTTPError(
+            "https://api.github.com/x", 404, "Not Found",
+            {"Content-Encoding": "gzip"}, _ErrResp())
+
+        def raise_it(req, timeout=None):
+            raise err
+
+        _patch_urlopen(self, raise_it)
+        with self.assertRaises(RuntimeError) as ctx:
+            ex.http_get("https://api.github.com/x", "t")
+        msg = str(ctx.exception)
+        self.assertIn("资源不存在", msg)
+        self.assertNotIn("Error -3", msg)
 
     def test_graphql_error_body_is_decoded(self):
         import urllib.error
