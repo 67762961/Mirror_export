@@ -73,10 +73,10 @@
   1. **新增网络调用一律走 `_fetch_once`**（或 `fetch_image_bytes`）：只有经过它才能吃到 gzip 与连接池。直接 `urllib.request.urlopen` 会绕过两者，且不报错。
   2. **`_POOL_HOSTS` 是硬边界**：往里面加 host 前必须确认它**不会重定向**。`http.client` 不跟随重定向，实测 `github.com/{owner}/{repo}/raw/...` 返回 302 + 空 body（urlopen 会自动跟到 `raw.githubusercontent.com`）。图片走的正是这类地址，进池等于静默拿到空文件。
   3. **限流等待一律走 `_rate_limit_wait`**，禁止各处自己读 `X-RateLimit-Reset`：官方是三段式（`Retry-After` → `remaining==0`+`Reset` → ≥60s），只做第二段会让「只带 Retry-After 的 403」走不到等待分支、直接打死整轮。且**权限 403 与限流 403 响应头完全一样**，第 3 段必须先读正文用 `_looks_like_rate_limit()` 确认，否则一次「Token 没权限」会白等 3×60s。
-- **gzip 的解压点有三个，缺一不可**：`http_get` 成功路径、`http_get` **错误路径**（`HTTPError` 的 body 同样是 gzip 的，漏了会让错误提示变一片乱码）、`graphql_post`。**图片下载刻意不加**：`_fetch_image_once` 按 `Content-Length` 判 `max_bytes`，压缩长度与解压后不是一回事，加了会让「2MB 上限」语义错乱。响应头一律用 `_header_get` 取（大小写无关），不要写 `headers.get("Content-Encoding")`——键名大小写由服务端决定。
+- **gzip 的解压点有三个，缺一不可**：`http_get` 成功路径、`http_get` **错误路径**（`HTTPError` 的 body 同样是 gzip 的，漏了会让错误提示变一片乱码）、`graphql_post`。**图片下载刻意不加**：`_fetch_image_once` 按 `Content-Length` 判 `max_bytes`，压缩长度与解压后不是一回事，加了会让「2MB 上限」语义错乱。响应头一律用 `_header_get` 取（大小写无关），不要写 `headers.get("Content-Encoding")`——键名大小写由服务端决定。解码失败**不抛**，且必须覆盖三种形态：`gzip.BadGzipFile`（声明 gzip 却发明文）、`EOFError`（流被截断）、`zlib.error`（deflate 结构损坏）。**`zlib.error` 不是 `OSError` 子类**，只写 `except (OSError, EOFError)` 会让一次坏流穿过 `http_get` 的全部 `except`——串行调用点直接「导出失败」退出，并发调用点静默缺数据。
 - **并发纪律（PR-2 引入，改 `parallel_map` / `PARALLEL_WORKERS` / `PARALLEL_RATE` 前必读）**：
   1. **并发只在 `parallel_map` 里实现一次**，三段业务循环（Commit diff / 文件内容 / 图片）共用。**禁止各处自己 `ThreadPoolExecutor`**——每处各写一份，限速与中断语义必然分叉。
-  2. **裸并发会比串行更慢**（实测：第一轮 4 路快 20 倍，第二轮 4 路慢 2.4 倍，差别只在触发了 429）。所以「有界并发 + 全局令牌桶 + 429 全局降速」三件缺一不可，`_RateGate.pause()` 必须让**整个池子**一起停，不是各自退避。
+  2. **裸并发会比串行更慢**（实测：第一轮 4 路快 20 倍，第二轮 4 路慢 2.4 倍，差别只在触发了 429）。所以「有界并发 + 全局令牌桶 + 429 全局降速」三件缺一不可，`_RateGate.pause()` 必须让**整个池子**一起停，不是各自退避。**接入点是 `_rate_limit_backoff()`**（`http_get` 的 403/429 与 `remaining == 0`、`graphql_post` 的 403/429，共 3 处）——定义了 `pause()` 不等于生效；分散写 `_GATE.pause()` 早晚漏一处，而漏了**不报错**，只是静默退回各自退避。
   3. **改造形态固定为「串行分拣 → 并行取数 → 串行组装/落盘」**，顺序不能颠倒。串行分拣那一步要负责：定分母、命中缓存先结算、**消耗 `diff_budget`**。预算若在并发里自增会超发（一次导出多拉几十条 diff，浪费配额且用户无感知）。
   4. **落盘永远在主线程**（`on_done` 里写）。子线程写文件会在中断时留下半个文件，也会让 `assets/.index.json` 与磁盘实际文件对不上。
   5. **命中缓存的条目要原样返回旧对象，不能重建**。重建走 `map_commit()` 会把 `files` 默认成 `[]`，于是「有 diff 但文件列表恰好为空」被改写成「没抓过」，下一轮重复下载。

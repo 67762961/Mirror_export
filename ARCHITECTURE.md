@@ -259,7 +259,11 @@ python export.py --repo owner/name --full   # 强制全量
 
 **gzip 的三个解压接入点缺一不可**：`http_get` 成功路径、`http_get` **错误路径**
 （`HTTPError` 的 body 同样是 gzip 的，漏了会让错误提示变一片乱码）、`graphql_post`。
-`_gzip_decode` 解码失败**不抛**（少数代理会声明 gzip 却发明文），按明文返回。
+`_gzip_decode` 解码失败**不抛**，按明文返回。失败形态有三：`gzip.BadGzipFile`
+（少数代理声明 gzip 却发明文）、`EOFError`（流被截断）、`zlib.error`（deflate
+结构损坏，**不是 `OSError` 子类**）。漏掉第三种时，一次坏流会穿过 `http_get` /
+`graphql_post` 的三层 `except`：串行段直接整轮退出，`parallel_map` 段只留一行
+`[warn]` 并让该条目落 `None`（静默缺数据）。
 头名取值一律走 `_header_get`（大小写无关），因为 `dict(resp.headers)` 的键名大小写
 由服务端决定。
 
@@ -325,7 +329,7 @@ an exact remaining count"），剩 4 次就干等一小时完全没必要。
 |------|------|------|
 | 有界并发 | `PARALLEL_WORKERS = 6` | 不让请求一次性涌出去 |
 | 全局限速 | `_RateGate`（所有 worker 共用一个） | 主动控速，尽量不去撞 |
-| 429 全局降速 | `_RateGate.pause()` | 撞墙时整个池子一起停，不是各自重试 |
+| 429 全局降速 | `_RateGate.pause()`，经 `_rate_limit_backoff()` 在 3 处限流等待前调用 | 撞墙时整个池子一起停，不是各自重试；单次截断 90s，只覆盖「后续取号」 |
 
 **三段循环统一的改造形态**（顺序不能颠倒）：
 
@@ -875,7 +879,7 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
    - Token 只发给 GitHub 系域名（`github.com` / `*.githubusercontent.com` / `githubassets.com`），不发给第三方 CDN；
    - 含 `jwt=` 的签名 CDN URL 不附带 Token（避免干扰）；
    - 正文附件需 Token 具备读取 Issues/PR 的权限（fine-grained：Issues + Pull requests → Read）。
-4. **速率**：`X-RateLimit-Remaining < 5` 或 HTTP 403/429 时自动等待；5xx 指数退避重试。
+4. **速率**：`X-RateLimit-Remaining == 0`（该值会抖，不做精确判断）或 HTTP 403/429 时自动等待，单次 ≤90s 且并发时整个池子一起停；5xx 指数退避重试。
 
 ## 8. 打包与运行
 
