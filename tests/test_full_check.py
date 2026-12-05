@@ -11,6 +11,7 @@
 - C10：边界用例（旧包、--skip-details、撞上限、compare 超上限）。
 """
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -88,6 +89,18 @@ def _meta(repo="octo/demo", branch="main", limits=None, options=None) -> dict:
 def _graph(branch="main", tip=None, nodes=None) -> dict:
     refs = {"branches": {branch: tip} if tip else {}, "tags": {}}
     return {"default_branch": branch, "refs": refs, "nodes": nodes or [], "truncated": False}
+
+
+def _old_meta(**kw) -> dict:
+    """旧包 meta：**没有任何自述块**（limits / options 都不写）。
+
+    等价于 c8dddf4（引入成功标记）之前那代导出的包——检查侧对它的全部依据
+    只剩「条目里有没有正向证据」。
+    """
+    m = {"repo": "octo/demo", "default_branch": "main",
+         "exported_at": "2026-11-01T00:00:00Z", "image_map": {}}
+    m.update(kw)
+    return m
 
 
 class MetaSelfDescriptionTest(unittest.TestCase):
@@ -292,8 +305,12 @@ class OfflineItemsTest(unittest.TestCase):
         self.assertEqual(items["issue_comments"]["status"], fc.ST_SKIPPED)
         self.assertEqual(items["commit_diffs"]["status"], fc.ST_SKIPPED)
 
-    def test_tooltip_prefixes_are_from_old_package_unknown(self):
-        # 旧包没有 options：不能猜「用户跳过了」，也不能猜「缺」，只能 unknown
+    def test_empty_package_has_no_holes(self):
+        # 旧包没有 options：不能猜「用户跳过了」，也不能猜「缺」，只能 unknown。
+        # **注意本用例用的是空 prs/issues**，它守的是「0 条 = 没有洞」，
+        # 而不是「旧包判 unknown」（后者见 EvidenceGradingTest）。
+        # 以前它的名字叫 `..._old_package_unknown`，与内容不符 —— 正是 P1-4
+        # 长期潜伏的原因：这条绿着，让人以为旧包场景已经被覆盖了。
         facts = self._facts(
             meta=_meta(),
             commits=_linear_commits(2, tip_sha=_sha(1)),
@@ -371,6 +388,30 @@ class OfflineItemsTest(unittest.TestCase):
         self.assertEqual(items["pr_comments"]["status"], fc.ST_INCOMPLETE)
         self.assertEqual(items["pr_comments"]["missing"], ["5"])
 
+    def test_pr_comments_hole_without_skip_known_is_unknown(self):
+        """旧包：有评论没内容，可能是 --skip-details 也可能是失败 → 判不了。"""
+        facts = self._facts(
+            meta=_old_meta(),                      # 没有 options.skip_details
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 5, "comments": 2, "issue_comments": []}],
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["pr_comments"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(items["pr_comments"]["unknown_cause"], fc.UC_LEGACY)
+
+    def test_issue_comments_hole_without_skip_known_is_unknown(self):
+        """同一纪律适用于 Issue 评论：`comments>0` 无内容且开关未知 → unknown。"""
+        facts = self._facts(
+            meta=_old_meta(),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            issues=[{"number": 7, "comments": 3, "issue_comments": []}],
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["issue_comments"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(items["issue_comments"]["unknown_cause"], fc.UC_LEGACY)
+
     def test_pr_comments_complete_with_new_marker(self):
         facts = self._facts(
             meta=_meta(options={"skip_details": False}),
@@ -428,6 +469,323 @@ class OfflineItemsTest(unittest.TestCase):
         )
         items = fc.offline_items(facts)
         self.assertEqual(items["files"]["status"], fc.ST_INCOMPLETE)
+
+
+class EvidenceGradingTest(unittest.TestCase):
+    """P1-4：旧包按**证据分级**判，不按「有没有自述块」一刀切。
+
+    判定纲领（改 `offline_items` 前先读）：
+
+    1. 条目自带成功标记或非空内容 → `complete`。旧包里 664 条 `has_diff=true`
+       就是这种正向证据，不能因为「缺 options」把它一起抹成「无法判断」。
+    2. 缺失只以「标记为 false / 键不存在」出现、而判断「跳过还是失败」所需的
+       开关未知 → `unknown`。
+    3. 只有开关**已知且为关**时，缺失才是确凿的 `incomplete`。
+
+    本类里 P3 / F3 / P2 是**守卫**（改前改后都必须绿），它们防的正是
+    「图省事写成一刀切 unknown」——那会把「知道」说成「不知道」。
+    """
+
+    def _facts(self, **datasets):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = _write_pkg(Path(td.name), **datasets)
+        return fc.collect_local_facts(root)
+
+    # -- A 组：自述字段本身 --
+
+    def test_self_description_flags_are_per_field(self):
+        """逐字段三态：不知道就是 None，绝不能是 False。"""
+        old = self._facts(meta=_old_meta(), commits=_linear_commits(1, tip_sha=_sha(1)),
+                          graph=_graph(tip=_sha(1)))
+        sd = old["self_description"]
+        self.assertFalse(sd["limits"])
+        self.assertFalse(sd["options"])
+        for field in ("skip_details", "include_contents", "no_assets", "file_bytes"):
+            self.assertIsNone(sd[field], f"{field} 未知时必须是 None，不是 False")
+
+        # 现网 11 月旧包的真实形态：有 limits.file_bytes、没有 options
+        mixed = self._facts(meta=_old_meta(limits={"file_bytes": 400000}),
+                            commits=_linear_commits(1, tip_sha=_sha(1)),
+                            graph=_graph(tip=_sha(1)))
+        self.assertTrue(mixed["self_description"]["limits"])
+        self.assertEqual(mixed["self_description"]["file_bytes"], 400000)
+        self.assertIsNone(mixed["self_description"]["skip_details"],
+                          "没有 options 时 skip_details 仍必须是未知")
+
+    def test_self_description_string_false_is_unknown(self):
+        """`skip_details: "false"` 是脏数据：`bool("false")` 为 True，方向会读反。"""
+        facts = self._facts(
+            meta=_old_meta(options={"skip_details": "false"}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 1, "files_fetched": False, "files": []}],
+        )
+        self.assertIsNone(facts["self_description"]["skip_details"])
+        items = fc.offline_items(facts)
+        # 读成 True 会判 skipped（"用户跳过了"），读成 False 会判 incomplete。
+        # 两者都是猜，正确结论只能是 unknown。
+        self.assertEqual(items["pr_details"]["status"], fc.ST_UNKNOWN)
+
+    # -- B 组：pr_details / commit_diffs --
+
+    def test_old_package_false_marker_is_unknown_not_incomplete(self):
+        """P1-4 现场：旧包 + `files_fetched=false` 以前判 incomplete。"""
+        facts = self._facts(
+            meta=_old_meta(),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 1, "files_fetched": False, "files": []}],
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["pr_details"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(items["pr_details"]["unknown_cause"], fc.UC_LEGACY)
+
+    def test_known_skip_details_false_marker_is_incomplete(self):
+        """守卫：开关已知且为关时，缺就是缺——不许一律 unknown。"""
+        facts = self._facts(
+            meta=_meta(options={"skip_details": False}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            prs=[{"number": 1, "files_fetched": False, "files": []}],
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["pr_details"]["status"], fc.ST_INCOMPLETE)
+        self.assertEqual(items["pr_details"]["missing"], ["1"])
+
+    def test_old_package_positive_evidence_is_complete(self):
+        """守卫（**一刀切实现会在这里红**）：有正向证据就是 complete。"""
+        facts = self._facts(
+            meta=_old_meta(),
+            # 显式构造「无 has_diff、但 files 非空」的 commit：判据是二选一为真
+            commits=[{"sha": "c1", "parents": [],
+                      "author_date": "2026-01-01T00:00:00Z",
+                      "files": [{"filename": "a.py"}]}],
+            graph=_graph(tip="c1"),
+            prs=[{"number": 1, "files": [{"filename": "a.py"}]}],   # 无 files_fetched 但有内容
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["pr_details"]["status"], fc.ST_COMPLETE)
+        self.assertEqual(items["commit_diffs"]["status"], fc.ST_COMPLETE)
+
+    def test_old_package_commit_without_diff_is_unknown(self):
+        facts = self._facts(
+            meta=_old_meta(),
+            commits=[{"sha": "c1", "parents": [],
+                      "author_date": "2026-01-01T00:00:00Z"}],   # 无 has_diff、无 files
+            graph=_graph(tip="c1"),
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["commit_diffs"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(items["commit_diffs"]["unknown_cause"], fc.UC_LEGACY)
+
+    # -- C 组：files / images --
+
+    def test_old_package_empty_contents_is_unknown(self):
+        tree = [{"path": "a.py", "type": "blob", "sha": "s1", "size": 10},
+                {"path": "b.py", "type": "blob", "sha": "s2", "size": 10}]
+        facts = self._facts(
+            meta=_old_meta(),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["files"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(items["files"]["unknown_cause"], fc.UC_LEGACY)
+
+    def test_old_package_partial_contents_without_file_bytes_is_unknown(self):
+        """有 include_contents 但缺 file_bytes：分母不可信，判不了。"""
+        tree = [{"path": "a.py", "type": "blob", "sha": "s1", "size": 10},
+                {"path": "b.py", "type": "blob", "sha": "s2", "size": 10}]
+        facts = self._facts(
+            meta=_old_meta(options={"include_contents": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {"a.py": "x"}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["files"]["status"], fc.ST_UNKNOWN)
+
+    def test_known_limits_partial_contents_is_incomplete(self):
+        """守卫：两个参数都已知时，缺文本就是确凿的 incomplete。"""
+        tree = [{"path": "a.py", "type": "blob", "sha": "s1", "size": 10},
+                {"path": "b.py", "type": "blob", "sha": "s2", "size": 10}]
+        facts = self._facts(
+            meta=_meta(limits={"file_bytes": 400000},
+                       options={"include_contents": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {"a.py": "x"}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["files"]["status"], fc.ST_INCOMPLETE)
+        self.assertEqual(items["files"]["missing"], ["b.py"])
+
+    def test_old_package_without_assets_is_unknown(self):
+        """旧包 + 树里有图、assets 空、无自述 → 仓库图判不了。
+
+        注意 `body_images` 在这里是 **complete**：`image_map` 为空意味着正文
+        根本没有外链图，零缺失是正向结论，与「仓库图缺不缺」无关。
+        两项独立判定（见 `test_images_and_body_images_are_judged_independently`）。
+        """
+        tree = [{"path": "img/a.png", "type": "blob", "sha": "s1", "size": 10},
+                {"path": "a.py", "type": "blob", "sha": "s2", "size": 10}]
+        facts = self._facts(
+            meta=_old_meta(),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {"a.py": "x"}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["images"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(items["images"]["unknown_cause"], fc.UC_LEGACY)
+        self.assertEqual(items["body_images"]["status"], fc.ST_COMPLETE)
+
+    def test_images_and_body_images_are_judged_independently(self):
+        """两项是两份数据，缺失各算各的——不许一个缺就把另一个也判 unknown。
+
+        「仓库里本来就 0 张图」是**不依赖任何开关的正向结论**。如果把它和
+        「正文图缺」绑在同一个 if 里，就会把「知道」说成「不知道」——
+        而那正是本 PR 要修的那类错误。
+        """
+        # 只有正文图缺（仓库 0 张图）
+        facts = self._facts(
+            meta=_old_meta(image_map={"u": "externals/x.png"}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": [{"path": "a.py", "type": "blob", "sha": "s", "size": 1}],
+                   "contents": {"a.py": "x"}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["images"]["status"], fc.ST_COMPLETE,
+                         "仓库 0 张图、零缺失，是正向结论，不该判 unknown")
+        self.assertEqual(items["body_images"]["status"], fc.ST_UNKNOWN)
+
+        # 只有仓库图缺（正文 0 张图）
+        facts = self._facts(
+            meta=_old_meta(image_map={}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": [{"path": "img/a.png", "type": "blob", "sha": "s1", "size": 1},
+                            {"path": "a.py", "type": "blob", "sha": "s2", "size": 1}],
+                   "contents": {"a.py": "x"}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["images"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(items["body_images"]["status"], fc.ST_COMPLETE,
+                         "正文 0 张图、零缺失，不该被仓库图的缺失带成 unknown")
+
+
+class SkippedGuardTest(unittest.TestCase):
+    """四态纪律②对所有合并路径成立：远端差集不得把 skipped 改判为缺。"""
+
+    def _facts(self, **datasets):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = _write_pkg(Path(td.name), **datasets)
+        facts = fc.collect_local_facts(root)
+        facts["offline_only"] = False
+        return facts
+
+    def test_apply_diffs_keeps_skipped_files(self):
+        """`--no-contents` 的包，远端当然有本地没有的文件——那不是洞。"""
+        tree = [{"path": "a.py", "type": "blob", "sha": "s1", "size": 10}]
+        facts = self._facts(
+            meta=_meta(limits={"file_bytes": 400000},
+                       options={"include_contents": False}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["files"]["status"], fc.ST_SKIPPED)
+
+        diffs = {"tree": {"missing_paths": ["b.py"], "missing_images": [],
+                          "remote_blobs": 2, "extra_paths": [], "remote_truncated": False}}
+        fc.apply_diffs(items, facts, diffs)
+        self.assertEqual(items["files"]["status"], fc.ST_SKIPPED)
+        # 而且不能顺手写上「远端树全部覆盖」——本地一个文本都没存
+        self.assertNotIn("全部覆盖", items["files"]["reason"])
+
+    def test_apply_diffs_keeps_skipped_images(self):
+        tree = [{"path": "img/a.png", "type": "blob", "sha": "s1", "size": 10}]
+        facts = self._facts(
+            meta=_meta(options={"no_assets": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["images"]["status"], fc.ST_SKIPPED)
+
+        diffs = {"tree": {"missing_paths": [], "missing_images": ["img/a.png"],
+                          "remote_blobs": 1, "extra_paths": [], "remote_truncated": False}}
+        fc.apply_diffs(items, facts, diffs)
+        self.assertEqual(items["images"]["status"], fc.ST_SKIPPED)
+
+    def test_apply_diffs_does_not_append_covered_to_unknown(self):
+        """`unknown` 之后不许追加「全部覆盖」——「判不了」和「全都在」并列会自相矛盾。
+
+        这是 C1 引入 `unknown` 后才暴露的连带问题：旧条件
+        `status != ST_INCOMPLETE` 在只有三态时是充分的，有 `unknown` 之后不再充分。
+        """
+        tree = [{"path": "a.py", "type": "blob", "sha": "s1", "size": 10},
+                {"path": "b.py", "type": "blob", "sha": "s2", "size": 10}]
+        facts = self._facts(
+            # include_contents 已知、file_bytes 未知 + 确有缺失 → unknown
+            meta=_old_meta(options={"include_contents": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {"a.py": "x"}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["files"]["status"], fc.ST_UNKNOWN)
+
+        diffs = {"tree": {"missing_paths": [], "missing_images": [],
+                          "remote_blobs": 2, "extra_paths": [], "remote_truncated": False}}
+        fc.apply_diffs(items, facts, diffs)
+        self.assertEqual(items["files"]["status"], fc.ST_UNKNOWN)
+        self.assertNotIn("全部覆盖", items["files"]["reason"],
+                         "「无法判断」不能和「远端全部覆盖」出现在同一句里")
+
+    def test_apply_diffs_appends_covered_to_complete(self):
+        """守卫：`complete` 仍要说明「远端树全部覆盖」，别把这条信息一起删了。"""
+        tree = [{"path": "a.py", "type": "blob", "sha": "s1", "size": 10}]
+        facts = self._facts(
+            meta=_meta(limits={"file_bytes": 400000},
+                       options={"include_contents": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {"a.py": "x"}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["files"]["status"], fc.ST_COMPLETE)
+
+        diffs = {"tree": {"missing_paths": [], "missing_images": [],
+                          "remote_blobs": 1, "extra_paths": [], "remote_truncated": False}}
+        fc.apply_diffs(items, facts, diffs)
+        self.assertEqual(items["files"]["status"], fc.ST_COMPLETE)
+        self.assertIn("全部覆盖", items["files"]["reason"])
+
+    def test_apply_diffs_upgrades_unknown_to_incomplete(self):
+        """守卫（防「把 unknown 也冻住」）：拿到具体路径就该升级成确凿证据。"""
+        tree = [{"path": "a.py", "type": "blob", "sha": "s1", "size": 10},
+                {"path": "b.py", "type": "blob", "sha": "s2", "size": 10}]
+        facts = self._facts(
+            meta=_old_meta(),                                   # 两个开关都未知
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": tree, "contents": {}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["files"]["status"], fc.ST_UNKNOWN)
+
+        diffs = {"tree": {"missing_paths": ["b.py"], "missing_images": [],
+                          "remote_blobs": 2, "extra_paths": [], "remote_truncated": False}}
+        fc.apply_diffs(items, facts, diffs)
+        self.assertEqual(items["files"]["status"], fc.ST_INCOMPLETE)
+        self.assertEqual(items["files"]["missing"], ["b.py"])
 
 
 class LastPageParsingTest(unittest.TestCase):
@@ -561,6 +919,45 @@ class RemoteMergeTest(unittest.TestCase):
         items = fc.apply_remote_totals({}, {"branches": 5}, facts)
         self.assertEqual(items["branches"]["status"], fc.ST_SKIPPED)
 
+    def test_no_branches_unknown_for_old_package(self):
+        """P1-4 同源：`--no-branches` 早于 meta.options 存在。
+
+        带它导出的旧包 `branches=[]`，与「被 --max-branches 截断」在数据上
+        不可区分。以前会被判「漏了 N 个分支」并建议调 --max-branches ——
+        正是本次要消灭的那类误报。
+        """
+        facts = self._facts({"branches": 0})          # 无 options
+        items = fc.apply_remote_totals({}, {"branches": 7}, facts)
+        b = items["branches"]
+        self.assertEqual(b["status"], fc.ST_UNKNOWN)
+        self.assertEqual(b["unknown_cause"], fc.UC_LEGACY)
+        self.assertNotIn("fix_param", b, "判不了时不许给出补拉参数（会把人引到无关的上限上）")
+
+    def test_branches_unknown_is_not_overridden_by_remote_total(self):
+        """守卫：旧包 loca=0 判 unknown 后，补齐远端数不该把它改成「缺」。"""
+        facts = self._facts({"branches": 0}, options={"no_branches": True})
+        items = fc.apply_remote_totals({}, {"branches": 5}, facts)
+        self.assertEqual(items["branches"]["status"], fc.ST_SKIPPED,
+                         "现代包明确 --no-branches 时仍必须是 skipped")
+
+    def test_offline_unknown_commits_cause_is_preserved(self):
+        """守卫：离线判「包里没有可定位的 tip」(package) 不许被改写成 remote。
+
+        以前 apply_remote_totals 会重建条目，把成因改成 remote，于是
+        brief 建议「联网再检查一次」——而「包内没有 tip」联网永远解决不了，
+        reason 还会断言「离线已确认历史无断链」，与离线的原话直接打架。
+        """
+        facts = {"counts": {"commits": 0}, "limits": {}, "options": {},
+                 "self_description": fc._self_description({})}
+        items = {"commits": fc._item("commits", local=0, status=fc.ST_UNKNOWN,
+                                     unknown_cause=fc.UC_PACKAGE,
+                                     reason="包里没有可定位的主干 tip，无法判断历史是否完整")}
+        fc.apply_remote_totals(items, {"commits": None}, facts)
+        c = items["commits"]
+        self.assertEqual(c["status"], fc.ST_UNKNOWN)
+        self.assertEqual(c["unknown_cause"], fc.UC_PACKAGE)
+        self.assertIn("主干 tip", c["reason"], "离线给的 reason 必须保留，不能被换成「已确认无断链」")
+
 
 class SummaryTest(unittest.TestCase):
     """C4：总状态优先级 —— 不完整 > 未知 > 完整。"""
@@ -643,6 +1040,72 @@ class CompareDiffTest(unittest.TestCase):
         r = fc.diff_commits("o/r", "t", base_sha=_sha(1), head_ref=_sha(1))
         self.assertEqual(r["missing"], [])
         self.assertFalse(r["truncated"])
+        self.assertFalse(r["capped"])
+
+    def test_page_cap_without_total_marks_capped(self):
+        """P1-5：5 页全满、响应里没有 `total_commits` → 必须标 capped。
+
+        改前 `declared = len(missing)`，于是 `len(missing) < declared` 恒假，
+        翻满 500 条仍然报 `truncated=False`，报告读起来像「正好差 500 条」。
+        """
+        def fake_get(url, token, **kw):
+            pg = int(re.search(r"[&?]page=(\d+)", url).group(1))
+            base = (pg - 1) * fc.COMPARE_PER_PAGE
+            return {"commits": [{"sha": _sha(base + i)}
+                                for i in range(1, fc.COMPARE_PER_PAGE + 1)],
+                    "ahead_by": 600, "status": "ahead"}, {}      # 刻意不给 total_commits
+
+        with _patch(fc.ex, "http_get", fake_get):
+            r = fc.diff_commits("o/r", "t", base_sha=_sha(9999), head_ref="main")
+        self.assertTrue(r["capped"])
+        self.assertTrue(r["truncated"])
+        self.assertEqual(r["cap"], fc.COMPARE_PER_PAGE * fc.COMPARE_MAX_PAGES)
+        self.assertEqual(len(r["missing"]), r["cap"])
+
+    def test_full_last_page_is_not_capped(self):
+        """守卫：最后一页不满 = 真翻完了，不许误标 capped。"""
+        def fake_get(url, token, **kw):
+            pg = int(re.search(r"[&?]page=(\d+)", url).group(1))
+            n = fc.COMPARE_PER_PAGE if pg == 1 else 30
+            base = (pg - 1) * fc.COMPARE_PER_PAGE
+            return {"commits": [{"sha": _sha(base + i)} for i in range(1, n + 1)],
+                    "ahead_by": 130, "status": "ahead"}, {}
+
+        with _patch(fc.ex, "http_get", fake_get):
+            r = fc.diff_commits("o/r", "t", base_sha=_sha(9999), head_ref="main")
+        self.assertFalse(r["capped"])
+        self.assertFalse(r["truncated"])
+        self.assertEqual(len(r["missing"]), fc.COMPARE_PER_PAGE + 30)
+
+    def test_capped_reason_mentions_api_limit_not_display_limit(self):
+        """两种「不全」必须分开说：达比对上限 ≠ 清单只列前 N 条。"""
+        missing = [_sha(i) for i in range(1, 501)]
+        items = {"commits": fc._item("commits", local=1, status=fc.ST_COMPLETE, reason="x")}
+        fc.apply_diffs(items, {"counts": {"commits": 1}}, {"commits": {
+            "missing": missing, "missing_count": 500,
+            "truncated": True, "capped": True, "cap": 500,
+        }})
+        reason = items["commits"]["reason"]
+        self.assertIn("已达单次比对上限", reason)      # 真实缺口可能更多
+        self.assertIn("清单只列出前", reason)          # 展示裁剪，总数是准的
+        self.assertIn("实际缺口可能更多", reason)
+
+    def test_capped_with_short_list_omits_display_clip_note(self):
+        """对照：缺口没超过 MISSING_KEEP 时只该说「达上限」，不出现展示裁剪的措辞。
+
+        上一条用 500 条，两种 note 必然同时出现 —— 单靠它无法证明两者是分开判的
+        （把 `len(missing) > MISSING_KEEP` 写成 `capped` 也能通过）。这条补上缺口。
+        """
+        items = {"commits": fc._item("commits", local=1, status=fc.ST_COMPLETE, reason="x")}
+        fc.apply_diffs(items, {"counts": {"commits": 1}}, {"commits": {
+            "missing": [_sha(i) for i in range(1, 41)],   # 40 < MISSING_KEEP(50)
+            "missing_count": 9000,
+            "truncated": True, "capped": True, "cap": 500,
+        }})
+        reason = items["commits"]["reason"]
+        self.assertIn("已达单次比对上限", reason)
+        self.assertNotIn("清单只列出前", reason,
+                         "缺口少于保留上限时不该说「只列出前 N 条」")
 
     def test_http_error_is_reported_not_swallowed(self):
         def boom(*a, **k):
@@ -911,6 +1374,56 @@ class BriefTest(unittest.TestCase):
         brief = fc.build_report(self._facts(), items)["brief"]
         self.assertEqual(brief["level"], "info")
         self.assertNotIn("通过", "".join(brief["lines"]))
+
+    def test_brief_unknown_advice_matches_cause(self):
+        """P1-4 的配套：第二句必须按成因给动作，否则对旧包是假指导。
+
+        旧包缺的是「当时的参数」，联网再查一百次也查不出来 —— 让它去联网
+        等于给了一条永远走不通的建议。
+        """
+        # 旧包成因 → 只说重导
+        items = {"pr_details": fc._item("pr_details", local=1, status=fc.ST_UNKNOWN,
+                                        unknown_cause=fc.UC_LEGACY)}
+        lines = fc.build_report(self._facts(), items)["brief"]["lines"]
+        self.assertIn("重导", "".join(lines))
+        self.assertNotIn("联网", "".join(lines))
+        self.assertEqual(len(lines), 2, "brief 的契约是两句话")
+
+        # 远端成因 → 只说联网
+        items = {"prs": fc._item("prs", local=1, status=fc.ST_UNKNOWN,
+                                 unknown_cause=fc.UC_REMOTE)}
+        lines = fc.build_report(self._facts(), items)["brief"]["lines"]
+        self.assertIn("联网", "".join(lines))
+        self.assertNotIn("重导", "".join(lines))
+        self.assertEqual(len(lines), 2)
+
+        # 混合成因 → 两句都说，但仍必须只有两行
+        items = {
+            "prs": fc._item("prs", local=1, status=fc.ST_UNKNOWN,
+                            unknown_cause=fc.UC_REMOTE),
+            "files": fc._item("files", local=0, status=fc.ST_UNKNOWN,
+                              unknown_cause=fc.UC_LEGACY),
+        }
+        lines = fc.build_report(self._facts(), items)["brief"]["lines"]
+        self.assertIn("联网", "".join(lines))
+        self.assertIn("重导", "".join(lines))
+        self.assertEqual(len(lines), 2, "两种成因必须合并成一句，不能变三行")
+
+    def test_report_schema_is_three_and_carries_self_description(self):
+        """schema 2→3 是纯追加：外部仍按 key 索引，但排查时能自证依据。"""
+        self.assertEqual(fc.SCHEMA_VERSION, 3)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = _write_pkg(Path(td.name), meta=_old_meta(limits={"file_bytes": 400000}))
+        report = fc.build_report(fc.collect_local_facts(root), {})
+        sd = report["baseline"]["self_description"]
+        self.assertEqual(sd["file_bytes"], 400000)
+        self.assertIsNone(sd["skip_details"])
+
+    def test_unknown_cause_absent_when_empty(self):
+        """空串不落键：旧报告的字段集合保持原样（schema 只追加、不改形状）。"""
+        entry = fc._item("prs", local=1, status=fc.ST_UNKNOWN)
+        self.assertNotIn("unknown_cause", entry)
 
     def test_brief_is_in_report_and_log_lines(self):
         items = {"prs": fc._item("prs", local=1, remote=2, status=fc.ST_INCOMPLETE,
