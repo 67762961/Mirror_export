@@ -219,7 +219,7 @@ python export.py --repo owner/name --full   # 强制全量
 | `--max-branch-diffs` | 30 | 本轮最多为多少条分支独有 commit 拉逐条 diff；0=不拉；`--skip-details` 时强制为 0 |
 | `--no-branches` | 关 | 完全不导出分支数据（`branches.js` 写空数组，查看器自动降级） |
 | `--max-commits` | 100 | 每轮从 HEAD 往回爬的 commit 窗口 |
-| `--max-commit-diffs` | 同 max-commits | 本轮最多新拉多少条 commit diff |
+| `--max-commit-diffs` | 窗口条数 + 缓存条数（实质不限） | 本轮最多新拉多少条 commit diff；0 = 不限 |
 | `--max-file-bytes` | 400000 | 单文件正文缓存上限 |
 | `--skip-details` | 关 | 不拉 diff/评论，更快；分支仍拉 ahead/behind/commits 骨架，仅跳过文件差异 |
 | `--no-contents` | 关 | 只保留文件树，不缓存源码 |
@@ -795,7 +795,7 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 | 数据 | 命中条件 | 行为 |
 |------|----------|------|
 | Commit 列表 | sha | 本轮窗口外的历史 commit 全部保留（无限累积） |
-| Commit diff | `has_diff` 或 `files` 非空 | 不重复拉 `/commits/{sha}`；**失败/超预算的条目不带 `files` 键**，下轮会重试 |
+| Commit diff | `has_diff` 或 `files` 非空 | 不重复拉 `/commits/{sha}`；**失败/超预算的条目不带 `files` 键**，下轮会重试；**窗口外仍缺 diff 的历史条目也参与本轮预算**（窗口优先，历史按新→旧取剩余额度） |
 | PR 详情 | `updated_at` 相同、`files_fetched`（旧包退化为 `files` 非空）**且** `pr_comments_fetched`（或 `issue_comments` 非空） | 整条复用；失败产生的空 `files` 不再被当成已完成 |
 | Issue 详情 | `updated_at` 相同且 `comments_fetched`（旧包退化为 `issue_comments` 非空） | 整条复用 |
 | PR 评论 | `updated_at` 相同且 `pr_comments_fetched`（或 `issue_comments` 非空） | 与 PR 详情同一判断，见下表「两个键不能合并」 |
@@ -811,9 +811,15 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 
 > **「失败 ≠ 空结果」原则**：增量缓存必须区分「上轮真的抓到了（哪怕结果是空）」与
 > 「上轮抓取失败 / 超出预算」。后者若被写成确定的空结果，就会把一次网络抖动或一次
-> `--skip-details` 永久固化成「已完成」，此后调大 `--max-commit-diffs` 也补不回来。
+> `--skip-details` 永久固化成「已完成」。
 > 因此 commit diff 用「`files` 键是否存在」、PR/Issue 用显式 `files_fetched` /
 > `comments_fetched` 标记来表达「已确认」，失败条目一律不带这些成功标记。
+>
+> **窗口外的历史条目不再漏补**：待补清单 = 本轮窗口内缺 diff 的 + 缓存里仍缺 diff
+> 的历史条目，按「窗口（新→旧）优先，历史（新→旧）拿剩余」分配预算，全部经
+> `export.plan_commit_diffs()` 一次算清（串行，不在并发里自增）。所以调大
+> `--max-commit-diffs` 现在真的能补回之前失败/超预算的缓存条目；更老的、从未导出过的
+> 提交仍要等 `--max-commits` 把它带进窗口。
 >
 > **两个评论标记键不能合并**（这一条是踩出来的，改之前务必读完）：
 >

@@ -59,7 +59,7 @@
 - 缓存写盘结果必须**如实反馈**：`save_cache()` 返回 bool，调用方（`upsert_profile` 等）据此抛错或提示，**禁止**在写盘失败时仍打印「已保存」——程序放在 Program Files / 只读 U 盘 / 磁盘满时用户会以为参数已持久化，重启后全部丢失。
 - `gui_core.normalize_profile` 对**每个字段**都要类型防御（含 `name` 用 `str()` 兜底）：`load_cache` 的 `except` 会把整个缓存文件隔离成 `.bad`，一个脏字段就足以让用户看到「0 个组合」且不知原因。
 - 「清除缓存」等提示语承诺清空的范围，实现必须一致（清完后调 `_apply_profile(dict(DEFAULT_PROFILE, name=""))` 让控件真正归位），否则界面留着旧值、用户点导出会拿残留参数跑一次。
-- 增量导出是默认行为：Commit 按 sha 无限累积、PR/Issue 按 `updated_at` 判断是否复用详情、文件内容与图片按 blob sha 判断变化；改增量逻辑时不得静默丢弃历史缓存。**「失败 ≠ 空结果」是硬约束**：抓取失败或超出预算的条目**不得**写成确定的空结果（commit 不带 `files` 键；PR/Issue 不带 `files_fetched` / `comments_fetched` 标记），否则一次网络抖动或一次 `--skip-details` 会被永久固化成「已完成」，之后调大 `--max-commit-diffs` 也补不回来。新增可增量复用的字段时，必须同时提供「已确认抓到」的成功标记。
+- 增量导出是默认行为：Commit 按 sha 无限累积、PR/Issue 按 `updated_at` 判断是否复用详情、文件内容与图片按 blob sha 判断变化；改增量逻辑时不得静默丢弃历史缓存。**「失败 ≠ 空结果」是硬约束**：抓取失败或超出预算的条目**不得**写成确定的空结果（commit 不带 `files` 键；PR/Issue 不带 `files_fetched` / `comments_fetched` 标记），否则一次网络抖动或一次 `--skip-details` 会被永久固化成「已完成」。commit diff 的待补清单由 `plan_commit_diffs()` 统一算（窗口优先、历史用剩余预算），失败/超预算的缓存条目会在后续轮次自动重试，调大 `--max-commit-diffs` 可补回；从未导出过的更老提交仍受 `--max-commits` 窗口限制。新增可增量复用的字段时，必须同时提供「已确认抓到」的成功标记。
 - 请求失败不得被当成空数据写出：`/branches` 等列表请求失败时**沿用上一轮快照**（分支是快照语义，清空会连带摧毁缓存），并在 `meta.file_stats.branches_stale` 标注本轮未刷新。
 - 跨轮派生字段不得依赖缓存命中分支：`related_pr_nums` 这类「只由本轮已拿到的数据派生」的字段，必须在复用判断**之前**无条件计算，否则命中缓存时会缺失该字段、后续回填段把 `related_prs` 覆盖成空值，静默丢数据。改 Release 对比段时注意这条。
 - `meta.image_map` 必须**跨轮合并**（新结果优先，并剔除目标文件已不存在的悬空项），不得整块覆盖：第二轮带 `--no-assets`、或本轮图片 URL 集合为空时，`assets/externals` 里已下载的图片仍要被查看器正确引用，否则正文图全部裂图。`--full` 全量导出不继承旧映射。
@@ -77,9 +77,9 @@
 - **并发纪律（PR-2 引入，改 `parallel_map` / `PARALLEL_WORKERS` / `PARALLEL_RATE` 前必读）**：
   1. **并发只在 `parallel_map` 里实现一次**，三段业务循环（Commit diff / 文件内容 / 图片）共用。**禁止各处自己 `ThreadPoolExecutor`**——每处各写一份，限速与中断语义必然分叉。
   2. **裸并发会比串行更慢**（实测：第一轮 4 路快 20 倍，第二轮 4 路慢 2.4 倍，差别只在触发了 429）。所以「有界并发 + 全局令牌桶 + 429 全局降速」三件缺一不可，`_RateGate.pause()` 必须让**整个池子**一起停，不是各自退避。**接入点是 `_rate_limit_backoff()`**（`http_get` 的 403/429 与 `remaining == 0`、`graphql_post` 的 403/429，共 3 处）——定义了 `pause()` 不等于生效；分散写 `_GATE.pause()` 早晚漏一处，而漏了**不报错**，只是静默退回各自退避。
-  3. **改造形态固定为「串行分拣 → 并行取数 → 串行组装/落盘」**，顺序不能颠倒。串行分拣那一步要负责：定分母、命中缓存先结算、**消耗 `diff_budget`**。预算若在并发里自增会超发（一次导出多拉几十条 diff，浪费配额且用户无感知）。
+  3. **改造形态固定为「串行分拣 → 并行取数 → 串行组装/落盘」**，顺序不能颠倒。串行分拣那一步要负责：定分母、命中缓存先结算、**消耗 `diff_budget`**（窗口优先、历史用剩余，统一由 `plan_commit_diffs()` 串行算清）。预算若在并发里自增会超发（一次导出多拉几十条 diff，浪费配额且用户无感知）。
   4. **落盘永远在主线程**（`on_done` 里写）。子线程写文件会在中断时留下半个文件，也会让 `assets/.index.json` 与磁盘实际文件对不上。
-  5. **命中缓存的条目要原样返回旧对象，不能重建**。重建走 `map_commit()` 会把 `files` 默认成 `[]`，于是「有 diff 但文件列表恰好为空」被改写成「没抓过」，下一轮重复下载。
+  5. **命中缓存的条目要原样返回旧对象，不能重建**。重建走 `map_commit()` 会把 `files` 默认成 `[]`，于是「有 diff 但文件列表恰好为空」被改写成「没抓过」，下一轮重复下载。（PR③ 起由 `build_commit_entry()` 唯一实现；历史回补走 `build_backfilled_entry()`，不经过 `map_commit()`，已映射形状不会被二次映射。）
   6. **中断必须仍是「200ms 内停」**：主线程自己消费结果队列、每轮查中断，命中即抛不等在途 worker。`PARALLEL_WORKERS <= 1` 时退化成串行语义，调用方不写两条路径。
 - **`download_repo_images` 的索引起手必须是 `load_asset_index(out)`**，不能只 `dict(prev_index or {})`：`finally` 会把这个 dict 整个写回 `.index.json`，调用方没传 `prev_index` 时上一轮记录会被全部抹掉，那些图明明还在 assets 里却要重下。中断 → 再导出最容易踩到。
 - **该分支的顺序不能动**：`HTTPError` 是 `URLError` 子类、`URLError` 是 `OSError` 子类。新分支必须排在 `HTTPError` / `URLError` **之后**，否则限流等待（403/429 + `X-RateLimit-Reset`）和 401/403/404 的 `_http_error_hint` 提示全废，且不会有任何报错——属于静默回归。`tests/test_http_retry.py` 的 `BranchOrderTest` 守着这条。

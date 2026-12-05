@@ -2268,7 +2268,8 @@ def commit_needs_diff(old: dict | None, skip_details: bool = False) -> bool:
 
     关键：必须区分「抓取失败 / 超出预算」与「抓到了，结果就是空」。
     旧实现只看 ``"files" in old``，而失败路径同样会写出 ``files: []``，
-    于是失败被永久固化成「已完成」，之后调大 --max-commit-diffs 也补不回来。
+    于是失败被永久固化成「已完成」。PR③ 起历史条目会重新进入待补预算，
+    但本条判据仍必须严格区分「没抓到」与「抓到了但没文件」。
     现在只有「明确标记过 has_diff」或「手里有非空文件列表」才算完成。
 
     **这里是唯一一份判据实现**：`export()` 与 `plan_commit_diffs()` 都复用它，
@@ -3752,7 +3753,9 @@ def main():
     ap.add_argument("--no-contents", dest="include_contents", action="store_false", default=True,
                     help="不缓存源码文件内容（只保留文件树）")
     ap.add_argument("--max-commit-diffs", type=int, default=None,
-                    help="本轮最多新拉多少条 commit 的文件 diff；默认与 --max-commits 相同")
+                    help="本轮最多新拉多少条 commit 的文件 diff（窗口内缺的优先，"
+                         "窗口外历史条目用剩余额度）；0 或不传=不限"
+                         "（按窗口条数 + 缓存条数封顶）")
     ap.add_argument("--no-assets", action="store_true",
                     help="不下载图片资源（README / PR / Issue 正文图片将无法离线显示）")
     ap.add_argument("--hub-root", default=None,
