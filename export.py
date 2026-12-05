@@ -43,6 +43,10 @@ API = "https://api.github.com"
 MAX_RETRIES = 3
 BACKOFF = 2.0
 
+# 限流单次等待上限。Reset 可能在一小时后，但一次睡满一小时会让「中断」与
+# 「重试一次看看」双双失效（`_sleep` 虽可切中断，用户看到的仍是「卡住不动」）。
+RATE_LIMIT_NAP_MAX = 90.0
+
 # 轮询取消标志的粒度：所有「本来要睡一会儿」的地方都按这个切片，
 # 保证限流等待（最长 90s）与退避重试都能被中断打断。
 CANCEL_SLICE = 0.2
@@ -244,15 +248,42 @@ class _RateGate:
             _sleep(delay)
 
     def pause(self, seconds: float) -> None:
-        """全局暂停：被限流时调用，让**所有** worker 一起停，而不是各自重试。
+        """全局暂停：让**所有** worker 一起停，而不是各自重试。
 
         这是「裸并发比串行更慢」那个坑的正解：单线程退避 = 其它线程继续撞墙。
+
+        ⚠ 定义处不会自动生效：生产接入点是 `_rate_limit_backoff()`（`http_get`
+        的 403/429 与 `remaining == 0`、`graphql_post` 的 403/429，共 3 处）。
+        分散写 `_GATE.pause()` 早晚漏一处，而漏了**不报错**，只是静默退回
+        「各自退避」。
         """
         with self._lock:
             self._next_at = max(self._next_at, time.time() + max(0.0, seconds))
 
 
 _GATE = _RateGate(PARALLEL_RATE)
+
+
+def _rate_limit_backoff(wait: float) -> None:
+    """限流等待：先让**整个池子**一起停，再睡当前线程。
+
+    为什么要这一层而不是各处直接 `_GATE.pause(); _sleep()`：
+      1. `pause` 与 `_sleep` 必须用**同一个**截断值。分散写会出现「闸门停 90s、
+         当前线程睡 3600s」这种半吊子状态；而且 3 处各写一遍，早晚漏一处——
+         漏了不报错，只是静默退回「各自退避」。
+      2. 「单次等待 ≤ `RATE_LIMIT_NAP_MAX`」这条不变式收在唯一出口，日志文案
+         与实际睡眠不会再对不上。
+
+    ⚠ 覆盖范围是「后续取号」：已经通过 `_GATE.wait()`、正在路上的请求照样
+    发出去。`_GATE.wait()` 在 `parallel_map` 的任务循环里，不在 `http_get`
+    里，改成「发请求前再取一次号」会翻倍消耗令牌、改变已验证的 8 req/s 语义。
+
+    为什么不写在 `_rate_limit_wait()` 里：那是纯函数，`tests/test_rate_limit.py`
+    直接调用它 20+ 次；写全局副作用会让「算多久」和「真的停」耦合。
+    """
+    nap = min(max(float(wait or 0.0), 0.0), RATE_LIMIT_NAP_MAX)
+    _GATE.pause(nap)
+    _sleep(nap)
 
 
 def parallel_map(fn, items, what: str = "", on_done=None):
@@ -910,13 +941,12 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                 except (TypeError, ValueError):
                     wait = 60
                 if wait > 0:
-                    # 日志要说**实际**睡多久：单次等待被 _sleep 上限截到 90s，
+                    # 日志要说**实际**睡多久：单次等待被截到 RATE_LIMIT_NAP_MAX，
                     # 而 reset 可能在一小时后。写成「等待 1092s」会让人以为
                     # 程序要睡满 18 分钟，实际只睡 90s 就继续下一轮。
-                    nap = min(wait, 90)
                     log(f"  [rate-limit] 剩余 0（配额将在 {wait}s 后重置），"
-                        f"本轮先等 {nap}s ...")
-                    _sleep(nap)
+                        f"本轮先等 {min(wait, RATE_LIMIT_NAP_MAX):.0f}s ...")
+                    _rate_limit_backoff(wait)
             ctype = _header_get(resp_headers, "Content-Type")
             if "application/json" in ctype:
                 return json.loads(body.decode("utf-8")), resp_headers
@@ -943,11 +973,12 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                     log(f"  [rate-limit] HTTP {e.code}（无 Retry-After / Reset），"
                         f"按 {wait:.0f}s 退避 ...")
                 else:
-                    # 日志要说**实际**睡多久：_sleep 单次上限 90s，而 reset 可能在
-                    # 一小时后。写「等待 1092s」会让人以为要睡满 18 分钟。
+                    # 日志要说**实际**睡多久：单次等待上限 RATE_LIMIT_NAP_MAX，
+                    # 而 reset 可能在一小时后。写「等待 1092s」会让人以为
+                    # 要睡满 18 分钟。
                     log(f"  [rate-limit] HTTP {e.code}（{wait:.0f}s 后恢复），"
-                        f"本轮先等 {min(wait, 90):.0f}s ...")
-                _sleep(min(wait, 90))
+                        f"本轮先等 {min(wait, RATE_LIMIT_NAP_MAX):.0f}s ...")
+                _rate_limit_backoff(wait)
                 continue
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
@@ -1479,8 +1510,9 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
                         f"（无 Retry-After / Reset），按 {wait:.0f}s 退避 ...")
                 else:
                     log(f"  [rate-limit] GraphQL HTTP {e.code}"
-                        f"（{wait:.0f}s 后恢复），本轮先等 {min(wait, 90):.0f}s ...")
-                _sleep(min(wait, 90))
+                        f"（{wait:.0f}s 后恢复），本轮先等 "
+                        f"{min(wait, RATE_LIMIT_NAP_MAX):.0f}s ...")
+                _rate_limit_backoff(wait)
                 continue
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
