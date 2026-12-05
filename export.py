@@ -2335,6 +2335,131 @@ def build_commit_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: 
     return entry
 
 
+def plan_commit_diffs(raw_commits: list, prev_commits: dict, budget,
+                      skip_details: bool = False,
+                      incremental: bool = True) -> dict:
+    """串行分拣：本轮给哪些 commit 拉 diff。纯函数：不发请求、不读全局、不改入参。
+
+    为什么抽出来：
+
+      1. 「发几个请求、发哪几个」是配额与正确性的唯一闸口，必须能被单测直接调用。
+         以前测试只能复刻一遍判据，复刻体与真实循环漂移时照样绿。
+      2. 窗口 + 历史两条来源共用同一个预算，写在一处才能看清分配顺序：
+         **窗口（新→旧）优先，历史（新→旧）拿剩余**。只按窗口定预算时，
+         窗口外的历史条目永远补不上，`fullcheck` 的「调大 --max-commit-diffs
+         再导一次」就成了空话（P1-1）。
+
+    ``history`` 里是**已映射形状**的旧条目（``message`` 在顶层、``parents`` 是
+    sha 字符串列表），与 window 里的原始 API 形状不同，不能混进同一个列表：
+    ``map_commit()`` 会对 ``parents`` 里的字符串调 ``.get()`` 直接抛 AttributeError。
+    因此合并交给 ``merge_history_commits()``，按缓存原序替换、不改位置。
+
+    返回 dict：
+
+    - ``window``：``[(raw, old|None, 是否抓)]``，与 raw_commits 同序、按 sha 去重
+    - ``history``：``[已映射旧条目]``，仅含本轮拿到预算的；按新→旧
+    - ``planned``：本轮真正要发的请求数 = window 内 need 数 + len(history)
+    - ``total_need``：不限预算时需要补的总数（日志/验收用）
+    - ``budget``：归一化后的预算
+
+    预算归一化收在这里：``None`` 或 ``<=0`` 表示**不限**（按窗口+缓存总量封顶）。
+    这条以前分散在 export() 与测试复刻体里，两边对「0 是不拉还是不限制」说法
+    相反（旧用例断言 0=不拉），是个认知陷阱。
+    """
+    if budget is None or budget <= 0:
+        budget = len(raw_commits) + len(prev_commits)
+
+    window = []
+    seen = set()
+    planned = 0
+    total_need = 0
+    for c in raw_commits:
+        sha = c.get("sha")
+        if not sha or sha in seen:
+            continue
+        seen.add(sha)
+        old = prev_commits.get(sha) if incremental else None
+        if old is not None and not commit_needs_diff(old, skip_details):
+            window.append((c, old, False))          # 命中缓存，0 次请求
+            continue
+        if skip_details:
+            window.append((c, old, False))
+            continue
+        total_need += 1
+        need = planned < budget
+        if need:
+            planned += 1
+        window.append((c, old, need))
+
+    history = []
+    if incremental and not skip_details:
+        api_shas = {c.get("sha") for c in raw_commits if c.get("sha")}
+        missing = [
+            old for sha, old in prev_commits.items()
+            if sha and sha not in api_shas and commit_needs_diff(old, skip_details)
+        ]
+        # 按时间新→旧：预算不够时优先补最近的提交
+        missing.sort(
+            key=lambda x: x.get("author_date") or x.get("committer_date") or "",
+            reverse=True,
+        )
+        total_need += len(missing)
+        for old in missing:
+            if planned >= budget:
+                break
+            history.append(old)
+            planned += 1
+
+    return {"window": window, "history": history, "planned": planned,
+            "total_need": total_need, "budget": budget}
+
+
+def build_backfilled_entry(old: dict, payload: dict) -> dict:
+    """用本轮回补到的 ``/commits/{sha}`` 结果，给一条历史条目补上 diff。
+
+    必须**新建**对象（与「命中缓存原样返回旧对象」相反）：旧条目没有 files 键，
+    如果在原对象上打补丁，`prev_commits` 与 `commits` 会指向同一个 dict，
+    下一轮的判据读到它自己的写入结果，成功/失败会互相污染
+    （`prev_commits` 直接来自读盘对象，不做深拷贝）。
+    """
+    item = dict(old)
+    item["files"] = [map_file(f) for f in (payload.get("files") or [])]
+    # 与 build_commit_entry 的 fetched 分支保持一致：stats 键总是有值（缺省 {}）
+    item["stats"] = payload.get("stats") or old.get("stats") or {}
+    item["has_diff"] = True
+    return item
+
+
+def merge_history_commits(prev_commits: dict, api_shas: set,
+                          hist_entries: list, fetch_results: dict) -> list:
+    """把窗口外的历史 commit 按**缓存原序**并入 commits；回补成功的替换成新条目。
+
+    返回 ``[(entry, 本轮回补成功?)]``。
+
+    为什么不是「把历史条目塞进 window」：
+
+      1. ``commits`` 的顺序必须与改前一致（与上一轮逐字节比对是验收手段）。
+         历史块一直是缓存插入序，而回补按 ``author_date`` 新→旧挑预算；两个顺序
+         混在一个列表里，一旦重排就把历史块顺序改了。
+      2. window 元素是原始 API 形状，历史条目是已映射形状（见
+         ``plan_commit_diffs`` 的说明），硬塞进 ``build_commit_entry`` 会在
+         ``map_commit`` 的 parents 上抛 AttributeError。
+      3. 本函数输出顺序 = prev_commits 插入顺序，与旧 step2 完全一致；只有
+         「回补成功」的条目换对象、不换位置 → 顺序天然不变。
+    """
+    out = []
+    targets = {old.get("sha") for old in hist_entries}
+    for sha, old in prev_commits.items():
+        if not sha or sha in api_shas:
+            continue
+        payload = fetch_results.get(sha) if sha in targets else None
+        if payload is None:
+            out.append((old, False))       # 没预算 / 抓取失败 → 原样保留，下轮重试
+        else:
+            out.append((build_backfilled_entry(old, payload), True))
+    return out
+
+
 def export(args) -> Path:
     # 每轮导出都必须重置进度状态：GUI 在同一进程内连续导出多个组合时，
     # 上一轮遗留的 overall=100 会让新一轮首帧直接显示 100%（见 reset_progress）。
@@ -2555,75 +2680,44 @@ def export(args) -> Path:
     prev_commits = {c.get("sha"): c for c in (prev.get("commits") or []) if c.get("sha")}
     api_shas = {c.get("sha") for c in raw_commits if c.get("sha")}
 
-    diff_budget = args.max_commit_diffs
-    if diff_budget is None or diff_budget <= 0:
-        diff_budget = len(raw_commits) + len(prev_commits)
     n_c_reuse = 0
     n_c_fetch = 0
     n_c_nodiff = 0
     commits = []
 
-    # 本轮待补 diff：先「窗口内新出现的」，再「历史缓存里仍缺的」
-    need_list = []
-    seen = set()
-    for c in raw_commits:
-        sha = c.get("sha")
-        if not sha or sha in seen:
-            continue
-        seen.add(sha)
-        old = prev_commits.get(sha) if incremental else None
-        if old is not None and not commit_needs_diff(old, args.skip_details):
-            continue
-        need_list.append(c)
-    # 历史中仍无 diff 的（更旧的）
-    if incremental and not args.skip_details:
-        hist_missing = [
-            old for sha, old in prev_commits.items()
-            if sha and sha not in api_shas and commit_needs_diff(old, args.skip_details)
-        ]
-        # 按时间新→旧
-        hist_missing.sort(
-            key=lambda x: x.get("author_date") or x.get("committer_date") or "",
-            reverse=True,
-        )
-        need_list.extend(hist_missing)
-
-    need_diff_n = min(len(need_list), diff_budget)
+    # 本轮待补 diff：窗口 + 历史缓存共用同一个预算（唯一实现在 plan_commit_diffs）。
+    # 串行分拣只做一次，后面的并行抓取与串行组装都只读这里的结论。
+    plan = plan_commit_diffs(raw_commits, prev_commits, args.max_commit_diffs,
+                             skip_details=args.skip_details,
+                             incremental=incremental)
+    window = plan["window"]
+    hist_entries = plan["history"]
+    n_window_need = sum(1 for _c, _o, need in window if need)
+    n_hist_need = plan["total_need"] - n_window_need
     log(
-        f"  缓存已有 {len(prev_commits)} 条 · 本轮 API 窗口 {len(raw_commits)} · 待补 diff {need_diff_n}"
-        f"（总待补 {len(need_list)}，本轮上限 {diff_budget}）"
+        f"  缓存已有 {len(prev_commits)} 条 · 本轮 API 窗口 {len(raw_commits)} · "
+        f"本轮计划 {plan['planned']}（窗口 {n_window_need} + 历史 {len(hist_entries)}）"
+        f"（总待补 {plan['total_need']}，上限 {plan['budget']}）"
     )
+    if n_hist_need:
+        log(f"  窗口外历史待补 {n_hist_need} 条 · 本轮回补 {len(hist_entries)} 条"
+            f"（需要限额请传 --max-commit-diffs）")
 
     # 1) 处理本轮 API 窗口（新→旧）
     #
     # 并发改造分三步，顺序不能颠倒（每步都有对应测试）：
-    #   a. **串行**去重 + 定预算：`diff_budget` 是按顺序消耗的，并发里自增会超发
-    #   b. **并行**抓 diff：只有拿到预算的那些才发请求
+    #   a. **串行**去重 + 定预算：在 plan_commit_diffs 里一次算完，并发里自增会超发
+    #   b. **并行**抓 diff：只有拿到预算的那些才发请求（窗口 + 历史回补）
     #   c. **串行**按原顺序组装：`commits` 的顺序必须与改前一致
+    # 分母仍是「API 窗口条数」：历史合并只是内存操作、不发请求，不该计入进度。
     stage_begin("Commit diff", len(raw_commits))
     t_commit = make_throttle(1)
-    seen2 = set()
-    # 窗口内去重后的条目，保持原顺序：[(c, old, 需要抓取?)]
-    window: list = []
-    n_c_fetch_planned = 0
-    for c in raw_commits:
-        sha = c.get("sha")
-        if not sha or sha in seen2:
-            continue
-        seen2.add(sha)
-        old = prev_commits.get(sha) if incremental else None
-        if old is not None and not commit_needs_diff(old, args.skip_details):
-            window.append((c, old, False))     # 命中缓存，无需请求
-            continue
-        if (not args.skip_details) and sha and n_c_fetch_planned < diff_budget:
-            n_c_fetch_planned += 1              # 串行定预算，并发时不会超发
-            window.append((c, old, True))
-        else:
-            window.append((c, old, False))
+    # 去重 + 定预算已在 plan_commit_diffs 里完成，这里只消费结论（保持原顺序）。
     n_c_nodiff = sum(1 for _c, _o, need in window if not need)
 
-    # b. 并行抓 diff（只有 need=True 的才进任务列表）
-    fetch_targets = [c for c, _o, need in window if need]
+    # b. 并行抓 diff（窗口内 need=True 的 + 需要回补的历史条目）
+    # 历史条目是已映射形状，但 _fetch_commit_diff 只读 c.get("sha")，可直接复用。
+    fetch_targets = [c for c, _o, need in window if need] + list(hist_entries)
     fetch_results: dict = {}
     if fetch_targets:
         def _fetch_commit_diff(c):
@@ -2668,19 +2762,21 @@ def export(args) -> Path:
     if not window:
         progress("Commit diff", 0, 0, "无新 commit")
 
-    # 2) 合并历史缓存：不在本轮窗口里的一律保留（无限累积）
+    # 2) 合并历史缓存：不在本轮窗口里的一律保留（无限累积）；本轮回补成功的换新条目
+    n_h_backfill = 0
     if incremental and prev_commits:
-        extra = 0
-        for sha, old in prev_commits.items():
-            if not sha or sha in api_shas:
-                continue
-            commits.append(old)
-            extra += 1
-        if extra:
-            log(f"  保留历史 commit: +{extra}（缓存无限累积）")
+        merged = merge_history_commits(prev_commits, api_shas,
+                                       hist_entries, fetch_results)
+        for entry, backfilled in merged:
+            commits.append(entry)
+            n_h_backfill += 1 if backfilled else 0
+        if merged:
+            log(f"  保留历史 commit: +{len(merged)}（缓存无限累积）"
+                f"，本轮回补 diff {n_h_backfill} 条")
 
     log(
-        f"  commits 总计 {len(commits)}（本轮 diff 新拉 {n_c_fetch}, 缓存复用 {n_c_reuse}, 无 diff {n_c_nodiff}）"
+        f"  commits 总计 {len(commits)}（本轮 diff 新拉 {n_c_fetch}, "
+        f"历史回补 {n_h_backfill}, 缓存复用 {n_c_reuse}, 无 diff {n_c_nodiff}）"
     )
 
     # --- pull requests（增量：updated_at 未变则复用详情） ---
