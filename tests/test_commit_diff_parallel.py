@@ -1,19 +1,23 @@
 # -*- coding: utf-8 -*-
-"""Commit diff 段并发化后的两条不变量。
+"""Commit diff 段的增量契约。
 
-改成并发时最容易出两个错，而且都不报错：
+本文件曾把「串行定预算」和「该不该重建条目」各复刻了一遍（`_plan` /
+`_make_exporter`），真实循环改了它们照样绿——假保证。PR③ 起一律调 `export.py`
+里的真实函数：
 
-1. **`diff_budget` 超发**。原实现是 `if n_c_fetch < budget: ... n_c_fetch += 1`，
-   串行时安全；并发时多个 worker 同时读到旧值，预算会被突破，
-   一次导出多拉几十条 diff（浪费配额，用户无感知）。
-2. **`commits` 顺序乱**。按完成顺序 append 会让 `commits.js` 与改前不同，
-   「与改前逐字节比对」这条验收手段失效。
+- ``plan_commit_diffs``：窗口（新→旧）优先、历史（新→旧）拿剩余预算；
+  预算归一化（None / 0 = 不限）只在这里实现
+- ``build_commit_entry``：命中缓存原样返回旧对象；没抓到且缓存也没有时不带 files
+- ``merge_history_commits`` / ``build_backfilled_entry``：历史按缓存原序合并，
+  回补成功的换新对象、失败的保留旧对象（下轮重试）
 
-现在的做法是「串行定预算 → 并行抓取 → 串行按原序组装」。
-下面用假的 http_get 验证这两条。
+另有一条端到端等价的回归（``_TwoRoundConvergenceTest``）：第一轮预算不足导致
+窗口外条目缺 diff，第二轮必须补上——这正是 P1-1 的现场。
 """
 
+import copy
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -22,84 +26,203 @@ sys.path.insert(0, str(ROOT))
 
 import export as ex  # noqa: E402
 
+PAYLOAD = {"files": [{"filename": "f", "patch": "+x", "additions": 1,
+                      "deletions": 0, "changes": 1, "status": "modified"}],
+           "stats": {"total": 1, "additions": 1, "deletions": 0}}
 
-class _BudgetPlannerTest(unittest.TestCase):
-    """把「串行定预算」这段逻辑单独测。
 
-    真实循环在 `export()` 里、依赖 args / repo / token，直接跑整轮要联网。
-    这里复刻那段判据，确保「预算消耗是在并发生效之前完成的」这个前提成立。
-    """
+def _raw(sha, date="2026-01-01T00:00:00Z"):
+    """构造原始 API 形状（`map_commit()` 真正会读的字段都给全）。"""
+    return {
+        "sha": sha,
+        "commit": {"message": f"subject {sha}",
+                   "author": {"name": "a", "email": "a@x", "date": date}},
+        "author": {"login": "a"},
+        "committer": {"login": "a"},
+        "parents": [{"sha": "p"}],
+    }
 
-    def _plan(self, shas, prev_commits, diff_budget, skip_details=False,
-              incremental=False, needs_diff=None):
-        need = needs_diff or (lambda old: old is None)
 
-        def commit_needs_diff(old):
-            return need(old)
+def _mapped(sha, date="2026-01-01T00:00:00Z", **kw):
+    """构造一条「上一轮导出落盘」的已映射条目。"""
+    item = {"sha": sha, "message": f"subject {sha}", "author_date": date,
+            "parents": ["p"]}
+    item.update(kw)
+    return item
 
-        seen2 = set()
-        window = []
-        planned = 0
-        for c in shas:
-            sha = c.get("sha")
-            if not sha or sha in seen2:
-                continue
-            seen2.add(sha)
-            old = prev_commits.get(sha) if incremental else None
-            if old is not None and not commit_needs_diff(old):
-                window.append((c, old, False))
-                continue
-            if (not skip_details) and sha and planned < diff_budget:
-                planned += 1
-                window.append((c, old, True))
-            else:
-                window.append((c, old, False))
-        return window, planned
+
+class _PlanCommitDiffsTest(unittest.TestCase):
+    """预算分配的唯一致命点：窗口与历史共用同一个预算。"""
 
     def test_budget_is_not_exceeded(self):
-        shas = [{"sha": f"s{i}"} for i in range(50)]
-        window, planned = self._plan(shas, {}, diff_budget=10)
-        self.assertEqual(planned, 10)
-        self.assertEqual(sum(1 for _c, _o, need in window if need), 10)
+        raw = [_raw(f"s{i}") for i in range(50)]
+        plan = ex.plan_commit_diffs(raw, {}, 10)
+        self.assertEqual(plan["planned"], 10)
+        self.assertEqual(sum(1 for _c, _o, need in plan["window"] if need), 10)
 
-    def test_budget_zero_means_no_fetch(self):
-        """diff_budget=0（--max-branch-diffs 0 或超出预算）时一条都不抓。"""
-        shas = [{"sha": f"s{i}"} for i in range(5)]
-        window, planned = self._plan(shas, {}, diff_budget=0)
-        self.assertEqual(planned, 0)
-        self.assertFalse(any(need for _c, _o, need in window))
+    def test_budget_zero_means_unlimited(self):
+        """0（CLI 的「不限」）归一化成窗口+缓存总量，不是「一条都不抓」。"""
+        raw = [_raw(f"s{i}") for i in range(5)]
+        plan = ex.plan_commit_diffs(raw, {}, 0)
+        self.assertEqual(plan["budget"], 5)
+        self.assertEqual(plan["planned"], 5)
 
     def test_cached_entries_do_not_consume_budget(self):
-        """命中缓存的不消耗预算——这是既有契约。"""
-        shas = [{"sha": f"s{i}"} for i in range(10)]
-        prev = {f"s{i}": {"has_diff": True} for i in range(6)}
-        window, planned = self._plan(
-            shas, prev, diff_budget=3, incremental=True,
-            needs_diff=lambda old: not (old and old.get("has_diff")),
-        )
+        raw = [_raw(f"s{i}") for i in range(10)]
+        prev = {f"s{i}": _mapped(f"s{i}", has_diff=True) for i in range(6)}
+        plan = ex.plan_commit_diffs(raw, prev, 3, incremental=True)
         # 前 6 条命中缓存，后 4 条里只有 3 条拿到预算
-        self.assertEqual(planned, 3)
-        need_count = sum(1 for _c, _o, need in window if need)
-        self.assertEqual(need_count, 3)
+        self.assertEqual(plan["planned"], 3)
+        self.assertEqual(sum(1 for _c, _o, need in plan["window"] if need), 3)
 
     def test_duplicate_sha_skipped(self):
-        """重复 sha 只算一次——否则预算被同一提交吃掉。"""
-        shas = [{"sha": "a"}, {"sha": "a"}, {"sha": "b"}, {"sha": "a"}]
-        window, planned = self._plan(shas, {}, diff_budget=10)
-        self.assertEqual(len(window), 2)
-        self.assertEqual(planned, 2)
+        raw = [_raw("a"), _raw("a"), _raw("b"), _raw("a")]
+        plan = ex.plan_commit_diffs(raw, {}, 10)
+        self.assertEqual(len(plan["window"]), 2)
+        self.assertEqual(plan["planned"], 2)
 
     def test_window_order_preserved(self):
-        """window 的顺序必须与 raw_commits 一致（新→旧）。"""
-        shas = [{"sha": f"s{i}"} for i in range(8)]
-        window, _ = self._plan(shas, {}, diff_budget=10)
-        self.assertEqual([c["sha"] for c, _o, _n in window],
+        raw = [_raw(f"s{i}") for i in range(8)]
+        plan = ex.plan_commit_diffs(raw, {}, 10)
+        self.assertEqual([c["sha"] for c, _o, _n in plan["window"]],
                          [f"s{i}" for i in range(8)])
 
     def test_skip_details_fetches_nothing(self):
-        shas = [{"sha": f"s{i}"} for i in range(5)]
-        _, planned = self._plan(shas, {}, diff_budget=10, skip_details=True)
-        self.assertEqual(planned, 0)
+        raw = [_raw(f"s{i}") for i in range(5)]
+        plan = ex.plan_commit_diffs(raw, {}, 10, skip_details=True)
+        self.assertEqual(plan["planned"], 0)
+        self.assertEqual(plan["history"], [])
+
+    def test_history_entries_consume_remaining_budget(self):
+        """核心回归：窗口 1 条缺 + 缓存 2 条缺、预算 10 → 三条都要拉。
+
+        PR③ 之前 `planned` 只会是 1，另外两条永远补不上。
+        """
+        raw = [_raw("n1")]
+        prev = {"o1": _mapped("o1", "2026-01-01T00:00:00Z"),
+                "o2": _mapped("o2", "2026-01-02T00:00:00Z")}
+        plan = ex.plan_commit_diffs(raw, prev, 10, incremental=True)
+        self.assertEqual(plan["planned"], 3)
+        self.assertEqual([o["sha"] for o in plan["history"]], ["o2", "o1"])
+        self.assertEqual(plan["total_need"], 3)
+
+    def test_history_selected_newest_first(self):
+        """预算不够时优先补最近的提交（与分支 diff 的口径一致）。"""
+        prev = {
+            "old1": _mapped("old1", "2026-01-01T00:00:00Z"),
+            "old2": _mapped("old2", "2026-01-02T00:00:00Z"),
+            "old3": _mapped("old3", "2026-01-03T00:00:00Z"),
+        }
+        plan = ex.plan_commit_diffs([], prev, 2, incremental=True)
+        self.assertEqual([o["sha"] for o in plan["history"]], ["old3", "old2"])
+
+    def test_history_skips_entries_with_diff_marker(self):
+        prev = {
+            "done": _mapped("done", has_diff=True),
+            "empty_but_done": _mapped("empty_but_done", files=[],
+                                      has_diff=True),
+            "missing": _mapped("missing"),
+        }
+        plan = ex.plan_commit_diffs([], prev, 10, incremental=True)
+        self.assertEqual([o["sha"] for o in plan["history"]], ["missing"])
+
+    def test_full_mode_has_no_history(self):
+        """--full 不继承历史，别偷偷回补。"""
+        raw = [_raw("n1")]
+        prev = {"o1": _mapped("o1"), "o2": _mapped("o2")}
+        plan = ex.plan_commit_diffs(raw, prev, 10, incremental=False)
+        self.assertEqual(plan["history"], [])
+        self.assertEqual(plan["planned"], 1)
+
+    def test_plan_does_not_mutate_inputs(self):
+        raw = [_raw("a"), _raw("b")]
+        prev = {"c": _mapped("c"), "d": _mapped("d", has_diff=True)}
+        raw_before, prev_before = copy.deepcopy(raw), copy.deepcopy(prev)
+        ex.plan_commit_diffs(raw, prev, 10, incremental=True)
+        self.assertEqual(raw, raw_before)
+        self.assertEqual(prev, prev_before)
+
+
+class _MergeHistoryCommitsTest(unittest.TestCase):
+    """历史合并：保序、去重、身份契约。"""
+
+    def test_merge_preserves_cache_order_and_skips_window(self):
+        prev = {"s1": _mapped("s1"), "s2": _mapped("s2"), "s3": _mapped("s3")}
+        merged = ex.merge_history_commits(prev, {"s2"}, [], {})
+        self.assertEqual([e["sha"] for e, _b in merged], ["s1", "s3"])
+        self.assertIs(merged[0][0], prev["s1"])
+
+    def test_merge_backfills_only_fetched_targets(self):
+        prev = {"s1": _mapped("s1"), "s2": _mapped("s2")}
+        merged = ex.merge_history_commits(
+            prev, set(), [prev["s1"]], {"s1": PAYLOAD})
+        self.assertTrue(merged[0][1])
+        self.assertIsNot(merged[0][0], prev["s1"])
+        self.assertFalse(merged[1][1])
+        self.assertIs(merged[1][0], prev["s2"])
+
+    def test_merge_returns_same_object_when_not_backfilled(self):
+        """没预算 / 抓取失败 → 原样返回旧对象，下轮才会被重试。"""
+        prev = {"s1": _mapped("s1")}
+        merged = ex.merge_history_commits(prev, set(), [prev["s1"]], {})
+        self.assertFalse(merged[0][1])
+        self.assertIs(merged[0][0], prev["s1"])
+
+    def test_backfilled_entry_carries_files_stats_has_diff(self):
+        old = _mapped("s1")
+        out = ex.build_backfilled_entry(old, PAYLOAD)
+        self.assertEqual(len(out["files"]), 1)
+        self.assertEqual(out["files"][0]["filename"], "f")
+        self.assertEqual(out["stats"]["total"], 1)
+        self.assertTrue(out["has_diff"])
+
+    def test_backfilled_entry_does_not_mutate_old(self):
+        old = _mapped("s1")
+        ex.build_backfilled_entry(old, PAYLOAD)
+        self.assertNotIn("files", old)
+        self.assertNotIn("has_diff", old)
+
+
+class _TwoRoundConvergenceTest(unittest.TestCase):
+    """P1-1 的端到端等价复现：窗口外的 commit 必须在后续轮次被补齐。
+
+    第 1 轮预算 1（窗口 3 条）→ 只有最新一条有 diff；
+    第 2 轮窗口只回 1 条新提交、预算 10 → 剩下 2 条历史必须补上。
+    改前第 2 轮 planned == 1，这两条永远没有 files（fullcheck 反复报错）。
+    """
+
+    def _round(self, raw, prev, budget):
+        plan = ex.plan_commit_diffs(raw, prev, budget, incremental=True)
+        fetched = {}
+        for c, _old, need in plan["window"]:
+            if need:
+                fetched[c["sha"]] = PAYLOAD
+        for old in plan["history"]:
+            fetched[old["sha"]] = PAYLOAD
+        commits = [
+            ex.build_commit_entry(c, old, fetched.get(c["sha"]), need,
+                                  skip_details=False)
+            for c, old, need in plan["window"]
+        ]
+        merged = ex.merge_history_commits(
+            prev, {c["sha"] for c in raw}, plan["history"], fetched)
+        commits.extend(entry for entry, _b in merged)
+        return plan, commits
+
+    def test_second_round_backfills_out_of_window_commits(self):
+        raw1 = [_raw("c3"), _raw("c2"), _raw("c1")]   # 新→旧
+        plan1, commits1 = self._round(raw1, {}, budget=1)
+        self.assertEqual(plan1["planned"], 1)
+        self.assertEqual([c["sha"] for c in commits1 if not c.get("has_diff")],
+                         ["c2", "c1"])
+
+        raw2 = [_raw("c4")]
+        prev2 = {c["sha"]: c for c in commits1}
+        plan2, commits2 = self._round(raw2, prev2, budget=10)
+        self.assertEqual(plan2["planned"], 3)                       # 1 新 + 2 历史
+        self.assertEqual([c["sha"] for c in commits2], ["c4", "c3", "c2", "c1"])
+        self.assertTrue(all(c.get("has_diff") for c in commits2))
+        self.assertEqual(len({c["sha"] for c in commits2}), len(commits2))
 
 
 class _OrderAfterFetchTest(unittest.TestCase):
@@ -112,7 +235,6 @@ class _OrderAfterFetchTest(unittest.TestCase):
         ex.PARALLEL_WORKERS = 4
         ex._GATE = ex._RateGate(1000.0)
         try:
-            import time
             shas = [f"s{i}" for i in range(12)]
             # 让前面的慢、后面的快：完成顺序必然与输入顺序不同
             delays = {i: (len(shas) - i) * 0.008 for i in range(len(shas))}
@@ -122,7 +244,7 @@ class _OrderAfterFetchTest(unittest.TestCase):
                 return sha, {"sha": sha, "files": [], "stats": {}}
 
             fetched = {}
-            results = ex.parallel_map(
+            ex.parallel_map(
                 lambda sha: fake_fetch(sha), shas,
                 on_done=lambda i, item, r: fetched.__setitem__(r[0], r[1])
                 if r else None,
@@ -167,59 +289,37 @@ class _OrderAfterFetchTest(unittest.TestCase):
 class _CachedEntryIdentityTest(unittest.TestCase):
     """命中缓存的条目必须**原样返回旧对象**，不能重建。
 
-    这条容易在并发改造里丢掉：重建会走 `map_commit()`，而它把 `files` 默认成
-    `[]`，于是「有 diff 但文件列表恰好为空」的条目会被改写成「没抓过」，
-    下一轮又去重拉一次——静默的配额浪费。
+    重建会走 `map_commit()`，而它把 `files` 默认成 `[]`，于是「有 diff 但文件
+    列表恰好为空」的条目会被改写成「没抓过」，下一轮又去重拉一次。
     """
 
-    def _make_exporter(self):
-        """把 export() 里那段 build_entry 的判据复刻出来。
-
-        直接调 export() 要联网，这里只测「该不该重建」这一个判断。
-        """
-        def commit_needs_diff(old):
-            return not (old and (old.get("has_diff") or old.get("files")))
-
-        def has_diff_done(old):
-            return bool(old and (old.get("has_diff") or old.get("files")))
-
-        def build_entry(c, old, fetched_payload, needs_fetch):
-            if not needs_fetch and old is not None and not commit_needs_diff(old):
-                return old
-            return {"sha": c.get("sha"), "rebuilt": True,
-                    "files": (fetched_payload or {}).get("files") or []}
-
-        return build_entry
-
     def test_cached_entry_returns_same_object(self):
-        build_entry = self._make_exporter()
-        old = {"sha": "abc", "has_diff": True, "files": []}
-        out = build_entry({"sha": "abc"}, old, None, needs_fetch=False)
+        old = _mapped("abc", has_diff=True, files=[])
+        out = ex.build_commit_entry(_raw("abc"), old, None, needs_fetch=False)
         self.assertIs(out, old, "命中缓存必须原样返回旧对象，不能重建")
 
     def test_entry_with_empty_files_but_has_diff_is_not_refetched(self):
         """`has_diff=True` 但 `files=[]` 是「抓到了、确实没有文件」，不是「没抓过」。"""
-        build_entry = self._make_exporter()
-        old = {"sha": "abc", "has_diff": True, "files": []}
-        out = build_entry({"sha": "abc"}, old, None, needs_fetch=False)
-        self.assertIn("files", out)
+        old = _mapped("abc", has_diff=True, files=[])
+        out = ex.build_commit_entry(_raw("abc"), old, None, needs_fetch=False)
+        self.assertIs(out, old)
         self.assertEqual(out["files"], [])
 
     def test_entry_without_diff_marker_is_rebuilt(self):
         """既无 has_diff 又无 files → 上轮没真抓到，必须重建（下轮重试）。"""
-        build_entry = self._make_exporter()
-        old = {"sha": "abc"}
-        out = build_entry({"sha": "abc"}, old, None, needs_fetch=False)
-        self.assertTrue(out.get("rebuilt"))
+        out = ex.build_commit_entry(_raw("abc"), {"sha": "abc"}, None,
+                                    needs_fetch=False)
+        self.assertNotIn("files", out)
+        self.assertFalse(out.get("has_diff"))
+        self.assertEqual(out["sha"], "abc")
 
     def test_fetched_entry_is_rebuilt(self):
         """本轮真抓到了 → 必须重建以带上新数据。"""
-        build_entry = self._make_exporter()
-        old = {"sha": "abc", "has_diff": True, "files": []}
-        out = build_entry({"sha": "abc"}, old, {"files": [{"filename": "x"}]},
-                          needs_fetch=True)
-        self.assertTrue(out.get("rebuilt"))
+        old = {"sha": "abc"}
+        out = ex.build_commit_entry(_raw("abc"), old, PAYLOAD,
+                                    needs_fetch=True)
         self.assertEqual(len(out["files"]), 1)
+        self.assertTrue(out["has_diff"])
 
 
 if __name__ == "__main__":
