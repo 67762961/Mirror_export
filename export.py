@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -636,8 +637,15 @@ def _looks_like_rate_limit(detail: str) -> bool:
 def _gzip_decode(body: bytes, headers: dict) -> bytes:
     """按 `Content-Encoding` 解压响应正文；非 gzip 时原样返回。
 
-    解码失败**不抛**：少数代理会声明 gzip 却发明文（或截断），此时按明文处理
-    比打死整轮导出好——真乱码会在后面的 `json.loads` 或写盘处暴露。
+    解码失败**不抛**：按明文处理比打死整轮导出好——真乱码会在后面的
+    `json.loads` 或写盘处暴露。失败形态有三类，**必须全部接住**：
+
+    - `gzip.BadGzipFile`：代理声明 gzip 却发明文（`OSError` 子类）；
+    - `EOFError`：合法 gzip 流被截断；
+    - `zlib.error`：deflate 结构损坏（CRC / 长度字段非法等）。**它不是
+      `OSError` 子类**，漏掉会让异常穿过 `http_get` / `graphql_post` 的三层
+      except：串行调用点直接「导出失败」退出，并发段只留一行 `[warn]` 并
+      静默丢数据。
 
     三个接入点缺一不可：`http_get` 成功路径、`http_get` 错误路径（`HTTPError`
     的 body 同样可能是 gzip 的，漏了会让错误提示变乱码）、`graphql_post`。
@@ -647,7 +655,7 @@ def _gzip_decode(body: bytes, headers: dict) -> bytes:
         return body
     try:
         return gzip.decompress(body)
-    except (OSError, EOFError):
+    except (OSError, EOFError, zlib.error):
         return body
 
 
