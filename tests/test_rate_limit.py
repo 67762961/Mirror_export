@@ -34,11 +34,29 @@ sys.path.insert(0, str(ROOT))
 import export as ex  # noqa: E402
 
 
+class _RecordGate:
+    """记录 pause 的假闸门：wait 直接放行，避免用例之间互相拖时间。"""
+
+    def __init__(self):
+        self.pauses = []
+        self._next_at = 0.0
+
+    def wait(self):
+        return
+
+    def pause(self, seconds):
+        self.pauses.append(seconds)
+
+
 def _patch(testcase, fake_urlopen, sleeps=None):
     """替换请求 seam 与 _sleep；sleeps 收集每次等待的秒数。
 
     mock 落点是 `_fetch_once` 而不是 `urlopen`：`api.github.com` 现在走连接池
     （见 `export._HttpPool`），patch urlopen 已经拦不到请求了。
+
+    同时把 `_GATE` 换成记录型假闸门：限流用例会让整个池子一起暂停，不隔离的话
+    真实闸门的 `_next_at` 会被推到 60~90s 后，污染同进程里字母序在后的用例
+    （`test_stages` / `test_viewer_js` 等都会跟着等）。
     """
     def fake_fetch(req, timeout=None):
         resp = fake_urlopen(req, timeout)
@@ -51,6 +69,9 @@ def _patch(testcase, fake_urlopen, sleeps=None):
     saved_sleep = ex._sleep
     ex._sleep = lambda s=0, *a, **k: bucket.append(s)
     testcase.addCleanup(setattr, ex, "_sleep", saved_sleep)
+    saved_gate = ex._GATE
+    ex._GATE = _RecordGate()
+    testcase.addCleanup(setattr, ex, "_GATE", saved_gate)
     return bucket
 
 
@@ -282,6 +303,76 @@ class GraphqlRateLimitTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ex.graphql_post("t", "query { viewer { login } }")
         self.assertEqual(sleeps, [])
+
+
+class GatePauseTest(unittest.TestCase):
+    """限流等待必须同时暂停**全局**闸门，而不是只让当前线程睡。
+
+    背景：`_RateGate.pause()` 曾经是死代码（只有 `tests/test_parallel.py` 调它），
+    撞 429 时 6 个 worker 各自退避、轮流再撞 —— 文档宣称的「429 全局降速」
+    从未生效。这几条用例钉住「该暂停时确实暂停、不该暂停时一次都不许停」。
+    """
+
+    def test_http_403_retry_after_pauses_pool(self):
+        """Retry-After: 3600 → 闸门只停 RATE_LIMIT_NAP_MAX(90s)，不是一小时。"""
+        err = _http_error(403, {"Retry-After": "3600", "X-RateLimit-Remaining": "4321"})
+        fake = _Scripted([err, _FakeResp(b'{"ok": 1}')])
+        sleeps = _patch(self, fake)
+        ex.http_get("https://api.github.com/x", "t")
+        self.assertEqual(ex._GATE.pauses, [90.0])
+        self.assertEqual(sleeps, [90.0], "闸门与当前线程必须用同一个截断值")
+
+    def test_http_429_without_headers_pauses_pool(self):
+        """429 天然是限流：没有时间头也按 60s 暂停整个池子。"""
+        body = json.dumps(
+            {"message": "You have exceeded a secondary rate limit."}).encode()
+        err = _http_error(429, {}, body)
+        fake = _Scripted([err, _FakeResp(b'{"ok": 1}')])
+        _patch(self, fake)
+        ex.http_get("https://api.github.com/x", "t")
+        self.assertEqual(ex._GATE.pauses, [60.0])
+
+    def test_graphql_403_pauses_pool(self):
+        """graphql_post 有同一个缺口，必须同样暂停。"""
+        err = _http_error(403, {"Retry-After": "2", "X-RateLimit-Remaining": "4321"},
+                          url="https://api.github.com/graphql")
+        fake = _Scripted([err, _FakeResp(b'{"data": {"viewer": {"login": "x"}}}')])
+        _patch(self, fake)
+        ex.graphql_post("t", "query { viewer { login } }")
+        self.assertEqual(ex._GATE.pauses, [2.0])
+
+    def test_permission_403_does_not_pause(self):
+        """权限 403 立刻失败：不能白停整个池子 90s，再把报错拖到三分钟后。"""
+        body = json.dumps(
+            {"message": "Resource not accessible by personal access token"}).encode()
+        err = _http_error(403, {"X-RateLimit-Remaining": "4321"}, body)
+        fake = _Scripted([err])
+        _patch(self, fake)
+        with self.assertRaises(RuntimeError):
+            ex.http_get("https://api.github.com/x", "t")
+        self.assertEqual(ex._GATE.pauses, [])
+
+    def test_500_backoff_does_not_pause(self):
+        """服务端 5xx 是传输层退避，暂停全局闸门没用，还会混淆两种语义。"""
+        err = _http_error(500, {}, b"")
+        fake = _Scripted([err, _FakeResp(b'{"ok": 1}')])
+        _patch(self, fake)
+        ex.http_get("https://api.github.com/x", "t")
+        self.assertEqual(ex._GATE.pauses, [])
+
+    def test_remaining_zero_success_path_pauses_pool(self):
+        """配额已确认耗尽：这次的等待同样要让整个池子一起停。"""
+        resp = _FakeResp(b'{"ok": 1}', {
+            "Content-Type": "application/json",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(int(time.time()) + 30),
+        })
+        fake = _Scripted([resp])
+        sleeps = _patch(self, fake)
+        ex.http_get("https://api.github.com/x", "t")
+        self.assertEqual(len(ex._GATE.pauses), 1)
+        self.assertEqual(ex._GATE.pauses, sleeps)
+        self.assertLessEqual(ex._GATE.pauses[0], 90)
 
 
 class BranchOrderStillIntactTest(unittest.TestCase):
