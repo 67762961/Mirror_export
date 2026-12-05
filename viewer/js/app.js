@@ -75,7 +75,13 @@
    * 渲染前必须净化：只保留排版类标签与安全属性，丢弃全部 on* 事件属性、
    * javascript:/vbscript:/data: 协议，以及 style 属性（最稳妥）。
    * 这是 AGENTS.md「所有从 GitHub 拉取的 HTML/文本在渲染前必须 esc() 或经受控的
-   * processRichHtml()」的落地点。 */
+   * processRichHtml()」的落地点**之一**。
+   *
+   * 正文的 XSS 出口共有三处，改任何一处都要同时确认另两处：
+   *   1) 原始 HTML 块 → sanitizeHtml()（本段）；
+   *   2) markdown 链接 → mdLink()（下面的 mdInline 段，走 safeUrl）；
+   *   3) window.open（右键「打开原图」）。
+   * 另外 labelHtml() 的颜色值直接拼进 style、不经本函数，由它自己校验 6 位 hex。 */
   const SAFE_TAGS = new Set([
     "a", "b", "strong", "i", "em", "u", "s", "del", "ins", "mark", "small", "sub", "sup",
     "code", "pre", "kbd", "samp", "var", "span", "div", "p", "br", "hr", "wbr",
@@ -85,9 +91,14 @@
     "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption", "colgroup", "col",
     "img", "picture", "source",
   ]);
-  // 允许保留的属性（其余一律丢弃；on* 由前缀规则单独拦）
+  // 允许保留的属性（其余一律丢弃；on* 由前缀规则单独拦）。
+  // 不含 id / name：正文 HTML 来自被镜像仓库，属外部输入，保留标识属性等于把
+  // 「用正文节点冒充页面自身控件」这条路留着（DOM clobbering）。查看器自身的 16 个 id
+  // 全在下面模板字符串里直接拼，不经本白名单，所以去掉不影响任何交互。
+  // 代价：正文里手写的 `<a name="x">` 锚点会失效——GitHub 正文的页内跳转用的是
+  // `#user-content-*`，本查看器本来就不生成这类锚点，实测 6 个真实镜像包零影响。
   const SAFE_ATTRS = new Set([
-    "href", "src", "alt", "title", "class", "id", "name", "width", "height",
+    "href", "src", "alt", "title", "class", "width", "height",
     "align", "valign", "colspan", "rowspan", "span", "start", "reversed", "type",
     "checked", "disabled", "open", "lang", "dir", "datetime", "cite",
     "data-full-src", "data-lang", "loading",
@@ -294,13 +305,10 @@
       return mdImgHtml(src, alt);
     });
     // markdown links
-    s = s.replace(/\[([^\]]+)\]\(\s*(&lt;[^&]+?&gt;|<[^>]+>|[^)\s]+)\s*\)/g, (_, label, href) => {
-      const h = mdHref(href);
-      return `<a href="${esc(h)}" class="md-link" data-md-href="${esc(h)}">${label}</a>`;
-    });
+    s = s.replace(/\[([^\]]+)\]\(\s*(&lt;[^&]+?&gt;|<[^>]+>|[^)\s]+)\s*\)/g, (_, label, href) => mdLink(href, label));
     // autolinks / bare urls → 同上
-    s = s.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_, u) => `<a href="${esc(u)}" class="md-link" data-md-href="${esc(u)}">${esc(u)}</a>`);
-    s = s.replace(/(^|[\s(])((?:https?:\/\/)[^\s<)]+)/g, (_, p, u) => `${p}<a href="${esc(u)}" class="md-link" data-md-href="${esc(u)}">${esc(u)}</a>`);
+    s = s.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_, u) => mdLink(u, esc(u)));
+    s = s.replace(/(^|[\s(])((?:https?:\/\/)[^\s<)]+)/g, (_, p, u) => p + mdLink(u, esc(u)));
     // issue refs (not in code)
     s = s.replace(/(^|[\s(])#(\d{1,7})\b/g, (_, p, n) => p + refHtml(n));
     // @mentions
@@ -324,6 +332,20 @@
       href = href.slice(1, -1).trim();
     }
     return href;
+  }
+
+  /* markdown 渲染里唯一的 <a> 出口。
+   * 为什么要有它：markdown 链接、autolink、裸 URL 三条路径原先各自拼 `<a href>`，
+   * 只用 esc()（只转义 & < > "），挡不住 javascript:/data:/vbscript: 这类协议——
+   * 正文来自被镜像仓库，属外部输入，等于把 XSS 出口留在了 sanitizeHtml() 之外。
+   * safeUrl() 是 sanitizeHtml() 过滤属性时用的同一个判定，这里复用而不是另写一套规则。
+   * 不合法时**不生成链接**、只返回已转义的文本：留一个 href 为空的 <a> 会让右键菜单
+   * 多出「在新标签打开」的无效项（与 sanitizeHtml 丢弃非法 href 的口径保持一致）。
+   * text 必须是已转义的字符串（mdInline 首行已整体 esc()）。 */
+  function mdLink(href, text) {
+    const h = mdHref(href);
+    if (!safeUrl(h)) return text;
+    return `<a href="${esc(h)}" class="md-link" data-md-href="${esc(h)}">${text}</a>`;
   }
 
   function decodeEntities(s) {
@@ -817,7 +839,10 @@
     if (!labels || !labels.length) return "";
     return labels
       .map((l) => {
-        const c = l.color || "6e7681";
+        // 颜色只认 6 位 hex：它会原样拼进 style 属性，而这条路径不经 sanitizeHtml()，
+        // 不做格式校验就等于允许 `red;background:url(https://evil/x)` 这类 CSS 注入。
+        // 不合法回落默认灰（与原先 `l.color || "6e7681"` 的观感一致）。
+        const c = /^[0-9a-fA-F]{6}$/.test(String((l && l.color) || "")) ? l.color : "6e7681";
         const r = parseInt(c.slice(0, 2), 16);
         const g = parseInt(c.slice(2, 4), 16);
         const b = parseInt(c.slice(4, 6), 16);
