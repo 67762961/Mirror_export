@@ -64,15 +64,68 @@ def app_root() -> Path:
 def exe_dir() -> Path:
     """程序所在目录：打包后是 exe 同目录，源码运行是项目目录。
 
-    组合缓存（`gh_token_cache.json`）就落在这里，**永远不进导出包**。
+    用于「跟着程序走的产物」：默认输出目录、日志另存为的起始位置。
+    **组合缓存不在这里**，见 `data_dir()`。
     """
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 
+def _dir_writable(d: Path) -> bool:
+    """真的写一个探针文件来判断目录可写。
+
+    为什么不用 `os.access`：Windows 上它对目录的判断不可靠——只读属性、
+    继承 ACL、UAC 虚拟化重定向都可能让它说谎，而这些正是我们最需要判准的场景
+    （Program Files、只读 U 盘）。
+    """
+    probe = d / ".mirror_write_probe"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        probe.write_bytes(b"x")
+        probe.unlink()
+        return True
+    except OSError:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _appdata_dir() -> Path:
+    """配置目录的回落位置。
+
+    Windows 用 `%LOCALAPPDATA%\\Mirror_export`（不是 Roaming：这份配置只对本机
+    有意义，别的机器解不开加密后的 Token，漫游过去反而制造困惑）；
+    其它平台退回 `~/.mirror_export`（源码可能被 Linux 跑）。
+    """
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or ""
+        if base:
+            return Path(base) / "Mirror_export"
+    return Path.home() / ".mirror_export"
+
+
+def data_dir() -> Path:
+    """配置目录：**exe 同目录优先，不可写时回落用户配置目录**。
+
+    两级回落的理由：
+    * 便携式部署是这个工具的核心场景之一（拷 U 盘、拷到另一台机器），缓存跟着
+      exe 走才符合直觉；
+    * 但 exe 放在 Program Files、只读 U 盘时同目录不可写，固定写在那里等于
+      「每次重启配置全丢」（`save_cache` 会如实返回 False，可用户没有别的选择）。
+
+    注意与 `exe_dir()` 的分界：**产物跟着 exe 走是对的，配置不该**。
+    """
+    here = exe_dir()
+    if _dir_writable(here):
+        return here
+    return _appdata_dir()
+
+
 # 本机组合缓存文件（仓库 + 输出目录 + Token + 数量上限 + 选项）
-TOKEN_CACHE_FILE = exe_dir() / "gh_token_cache.json"
+TOKEN_CACHE_FILE = data_dir() / "gh_token_cache.json"
 
 
 def mask_token(token: str) -> str:
