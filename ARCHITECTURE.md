@@ -577,9 +577,13 @@ GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls
   `data/meta.js` 的兄弟目录时直接采用；否则弹二次确认显示将建在哪，取消则本次不登记
   （勾选状态保留）。枚举父目录失败（只读盘 / 权限受限）按「不像」处理，不让勾选失效。
   该字段随组合保存（`hub`），缺省 `False`；
-- 后台线程调用 `export_mod.export(args)`；`_start()` 在起线程**之前**先判
-  `self.worker.is_alive()`：按钮在导出期间是禁用的，但 `Enter` 走 `QShortcut` 不受按钮
-  禁用态约束，不挡这一道就会并发起两个 `export()` 写同一个输出目录（实测复现过）。
+- 后台线程调用 `export_mod.export(args)`；`_start()` 与 `_check_full()` 在起线程**之前**
+  都判同一个 `_busy_kind()`（返回 `""` / `export` / `check`）：按钮在运行期间是禁用的，
+  但 `Enter` 走 `QShortcut` 不受按钮禁用态约束，不挡这一道就会并发起两个工作线程
+  写同一个输出目录（实测复现过）。判定内部**同时**看标志位（`_exporting` / `_checking`）
+  与线程存活：只查 `is_alive()` 会漏掉「线程已退出、终态信号还没被 `_poll` 消费」那个
+  轮询周期（80ms），实测该窗口里按 Enter 能顶开第二个导出。忙提示走 `_notify_busy()`，
+  且**必须幂等**（`Enter` 的 `QShortcut` `autoRepeat=True`，按住会连发）。
 - 用 `queue` + `QTimer`（80ms）轮询消费日志与 `__PROGRESS__`；`_apply_progress` 把机器行交给
   `gui_core.parse_progress()` 解析成四段信息，`overall` 缺失时退回 `done/total`（兼容旧 exporter）。
   `__FAIL__` 保留进度条当前位置不清零，便于定位卡在哪一步。
