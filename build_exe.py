@@ -220,9 +220,42 @@ def main() -> int:
             print("ERROR: exe not found", file=sys.stderr)
             return 1
         exe = found[0]
+
+    # ---- 成功分支：清理不该随产物分发的东西 ----
+    # 位置很关键：必须放在「exe 确认存在」之后。放到 run(args) 后面会在
+    # PyInstaller 失败时也执行，把用户本机的组合缓存白删了。
+    removed = _purge_token_cache(DIST)
+    if removed:
+        print(f"已移除产物目录里的 Token 缓存：{', '.join(removed)}")
+
     print(f"OK: {exe}")
     print(f"Size: {exe.stat().st_size / 1024 / 1024:.2f} MB")
+    print(f"Version: {version}")
     return 0
+
+
+def _purge_token_cache(dist: Path) -> list:
+    """清掉产物目录里的本机凭据，返回被移除的文件名列表。
+
+    README 让用户把 `dist/Mirror_export.exe` 拷到外网机器；若整个目录被压缩
+    分发，同目录的 `gh_token_cache.json`（明文或密文）会一起流出去。
+
+    这是**发版卫生**问题，不是构建正确性问题：删不掉（文件被占用、权限不足）
+    时只告警不失败——exe 已经成功产出，不该因为清不掉一个旁路文件而返回非 0。
+    """
+    targets = ("gh_token_cache.json", "gh_token_cache.json.bad")
+    removed = []
+    for name in targets:
+        p = dist / name
+        if not p.exists():
+            continue
+        try:
+            p.unlink()
+            removed.append(name)
+        except OSError as e:
+            print(f"警告: 无法移除 {p}（{e}）——请手工删除，勿随产物分发",
+                  file=sys.stderr)
+    return removed
 
 
 if __name__ == "__main__":
