@@ -470,11 +470,15 @@ def classify_log_line(line: str) -> str:
     return LOG_INFO
 
 
-def summarize_failure(lines: list) -> str:
+def summarize_failure(lines: list, fallback: str = "导出失败，详见日志") -> str:
     """从错误相关的日志行里挑一句最适合放在界面上当「失败原因」的摘要。
 
     优先用 `[错误]` 行（那是导出线程自己给的可读说明），其次任意 error 级行；
     都没有就退回最后一条非空日志。结果截断到 160 字符，避免把整段 traceback 塞进状态栏。
+
+    `fallback` 是「一行可用日志都没有」时的兜底句。默认值保持导出侧口径不变（既有
+    调用与用例不受影响）；检查侧要传自己的句子——它弹的提示条标题是「检查失败」，
+    正文若还说「导出失败」，同一张卡片里就自相矛盾了。
     """
     picked = ""
     for line in lines:
@@ -493,7 +497,7 @@ def summarize_failure(lines: list) -> str:
                 picked = text
                 break
     if not picked:
-        return "导出失败，详见日志"
+        return fallback
     return picked if len(picked) <= 160 else picked[:157] + "..."
 
 

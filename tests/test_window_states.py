@@ -360,6 +360,87 @@ class WindowStatesTest(unittest.TestCase):
         self.assertEqual(title, "已中断检查", f"检查中断用了导出文案：{title!r}")
         self.assertNotIn("断点续传", content, "检查没有断点续传，这话是从导出抄来的")
 
+    def test_check_fail_fallback_says_check_not_export(self):
+        """检查失败且本轮日志为空时，兜底句也不许说「导出失败」。
+
+        `summarize_failure()` 的默认兜底串是「导出失败，详见日志」，检查侧必须
+        显式传 `fallback=`，否则同一张卡片里标题「检查失败」、正文「导出失败」。
+        """
+        self.w._checking = True
+        self.w.page.action.set_checking(True)
+        self.w._check_log = []      # 本轮检查日志为空
+        self.w._run_log = []        # 上一轮导出日志也为空
+        self.w.q.put("__CHECK_FAIL__")
+        self.w._poll()
+        errors = [(title, content) for level, title, content, _b in _StubBar.calls
+                  if level == "error"]
+        self.assertTrue(errors, "检查失败没有弹提示")
+        _title, content = errors[-1]
+        self.assertNotIn("导出失败", content, f"检查失败的正文仍说导出失败：{content!r}")
+        self.assertIn("检查失败", content, f"兜底句没有换成检查口径：{content!r}")
+
+    # ---------- 标志卡死（P-1 / P-2 的回归守卫） ----------
+    def test_start_survives_thread_start_failure(self):
+        """后台线程起不来时必须回滚 `_exporting`，否则两个入口一起永久锁死。
+
+        `_exporting` 是守卫的硬条件，而 `__DONE__` 永远不会来 —— 标志留成 True
+        就再也清不掉，用户只能重启程序。
+        """
+        original = threading.Thread.start
+
+        def boom(_self):
+            raise RuntimeError("can't start new thread")
+
+        threading.Thread.start = boom
+        try:
+            with self.assertRaises(RuntimeError):
+                self.w._start()
+        finally:
+            threading.Thread.start = original
+
+        self.assertFalse(self.w._exporting, "线程起不来时 _exporting 没回滚")
+        self.assertEqual(self.w._busy_kind(), "", "启动失败后仍被认为在忙（会锁死）")
+        # 关键：必须还能重试
+        self.w._start()
+        self.assertTrue(_StubExport.entered.wait(3), "启动失败后无法重试（死锁）")
+
+    def test_check_survives_thread_start_failure(self):
+        """检查侧同构：`_checking` 也要回滚，否则检查与导出双双失效。"""
+        original = threading.Thread.start
+
+        def boom(_self):
+            raise RuntimeError("can't start new thread")
+
+        threading.Thread.start = boom
+        try:
+            with self.assertRaises(RuntimeError):
+                self.w._check_full()
+        finally:
+            threading.Thread.start = original
+
+        self.assertFalse(self.w._checking, "线程起不来时 _checking 没回滚")
+        self.assertEqual(self.w._busy_kind(), "", "启动失败后仍被认为在忙（会锁死）")
+
+    def test_poll_clears_flag_before_touching_ui(self):
+        """终态分支必须先清标志再看 UI：`progress.set_*()` 抛异常时也不能锁死。
+
+        `_end_check()` / `_end_export()` 排在 `progress` 调用之后的话，一旦控件
+        已销毁、`set_done()` 抛异常，标志就永远留在 True。
+        """
+        self.w._checking = True
+        self.w.page.action.set_checking(True)
+
+        def boom():
+            raise RuntimeError("模拟控件已销毁")
+
+        self.w.page.progress.set_done = boom
+        with self.assertRaises(RuntimeError):
+            self.w.q.put("__CHECK_DONE__")
+            self.w._poll()
+
+        self.assertFalse(self.w._checking, "进度条抛异常时 _checking 没清掉（会锁死）")
+        self.assertEqual(self.w._busy_kind(), "", "UI 异常后仍被认为在忙")
+
 
 if __name__ == "__main__":
     unittest.main()

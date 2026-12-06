@@ -622,14 +622,14 @@ class MainWindow(FluentWindowBase):
                     QApplication.beep()
                     self._notify_success()
                 elif line == "__CHECK_DONE__":
+                    self._end_check()               # 先清标志再看 UI（已含 set_checking(False)）
                     self.page.progress.set_done()
-                    self._end_check()               # 已含 set_checking(False) → run_btn 恢复
                     self.page.open_btn.setEnabled(True)
                     self._notify_check_done()
                 elif line == "__CHECK_STOPPED__":
                     # 检查中断：与导出中断同口径 —— 不报错、不算失败摘要
-                    self.page.progress.set_stopped()
                     self._end_check()
+                    self.page.progress.set_stopped()
                     self.page.open_btn.setEnabled(True)
                     self.page.status_label.setText("已中断检查 · 已写入的内容不会回滚，重跑会覆盖报告")
                     self._notify_check_stopped()
@@ -637,7 +637,8 @@ class MainWindow(FluentWindowBase):
                     self._end_check()
                     self.page.open_btn.setEnabled(True)
                     self.page.progress.set_failed()
-                    reason = summarize_failure(self._check_log or self._run_log)
+                    reason = summarize_failure(self._check_log or self._run_log,
+                                               fallback="检查失败，详见日志")
                     self.page.status_label.setText(f"检查失败：{reason}")
                     self._notify_check_failure(reason)
                 elif line.startswith("__CHECK_REPORT__"):
@@ -911,18 +912,34 @@ class MainWindow(FluentWindowBase):
                         pass
 
         self.check_worker = threading.Thread(target=run, daemon=True)
-        self.check_worker.start()
+        try:
+            self.check_worker.start()
+        except BaseException:
+            # 与导出侧同口径：标志是守卫的硬条件，线程起不来时必须退回待机，
+            # 否则 `_checking` 永远为 True，「检查」与「导出」两个入口同时失效。
+            self._checking = False
+            self.page.action.set_checking(False)
+            self.page.open_btn.setEnabled(True)
+            self.page.progress.set_failed()
+            self.page.status_label.setText("检查启动失败：无法创建后台线程")
+            raise
 
     def _end_export(self) -> None:
         """导出收尾：清掉本轮标记（与 `_end_check()` 对称）。
 
-        必须在三个终态分支的**第一行**调用，和 `_end_check()` 同一位置 ——
-        任何一条分支漏了，守卫就会永远认为「还在导出」，用户只能重启程序。
+        必须在导出侧三个终态分支（`__DONE__` / `__STOPPED__` / `__FAIL__`）的**第一行**
+        调用，和检查侧 `_end_check()` 的位置完全对齐 —— 任何一条分支漏了，或放在会抛
+        异常的 UI 调用之后，标志就清不掉、守卫会永远认为「还在导出」，用户只能重启。
         """
         self._exporting = False
 
     def _end_check(self) -> None:
-        """检查收尾：清掉本轮标记并恢复控件（三选一终止分支都要走这里）。"""
+        """检查收尾：清掉本轮标记并恢复控件。
+
+        必须在检查侧三个终态分支（`__CHECK_DONE__` / `__CHECK_STOPPED__` /
+        `__CHECK_FAIL__`）的**第一行**调用：`progress.set_*()` 这类 UI 调用有抛异常的可能
+        （控件已销毁等），放在它后面就会漏清标志，进而把两个入口一起锁死。
+        """
         self._checking = False
         self.page.action.set_checking(False)
 
@@ -1033,7 +1050,21 @@ class MainWindow(FluentWindowBase):
                         pass
 
         self.worker = threading.Thread(target=run, daemon=True)
-        self.worker.start()
+        try:
+            self.worker.start()
+        except BaseException:
+            # 线程起不来（句柄耗尽 / 被杀软拦截 / 资源受限）：必须把本轮标记与控件
+            # 一起退回待机。**标志是守卫的硬条件**，留成 True 就再也清不掉 ——
+            # `__DONE__` 永远不会来，用户按 Enter 只会看到「正在导出」，
+            # 只能重启程序。改动前只查 `worker.is_alive()`，此时为 False 尚可重试，
+            # 所以这一支是引入 `_exporting` 之后必须自己兜住的。
+            self._exporting = False
+            self.page.action.set_running(False)
+            self.page.open_btn.setEnabled(True)
+            self._set_profile_btns_state(True)
+            self.page.progress.set_failed()
+            self.page.status_label.setText("导出启动失败：无法创建后台线程")
+            raise
 
     def _stop(self) -> None:
         """「中断」：请求协作式中断，导出/检查线程在下一个检查点退出。
