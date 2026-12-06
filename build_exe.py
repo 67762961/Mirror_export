@@ -14,6 +14,7 @@
 from pathlib import Path
 import importlib.util
 import os
+import re
 import shutil
 import sys
 
@@ -51,6 +52,58 @@ def check_ui_dependencies() -> bool:
     print("  处理: pip install PyQt6 PyQt6-Fluent-Widgets", file=sys.stderr)
     print("  （打包必须在装有这些包的解释器里跑；源码运行同样需要它们）", file=sys.stderr)
     return False
+
+
+def _version() -> str:
+    """读版本号；**唯一来源是 `export.VERSION`**。
+
+    这里不写第二份常量：发版时改一处忘一处，exe 属性与 User-Agent 就会对不上。
+    用 import 而不是解析源码文本，顺带保证「打包脚本与导出核心用的是同一个数」。
+    """
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import export  # noqa: E402 - 必须在补 sys.path 之后
+    return str(export.VERSION)
+
+
+def _write_version_file(build_dir: Path, version: str) -> Path:
+    """生成 PyInstaller 的 Windows 版本资源脚本，返回文件路径。
+
+    为什么生成而不是手工维护一个 .txt：版本号只有 `export.VERSION` 一个来源，
+    手工维护第二份必然分叉（否则发版时改一处忘一处）。
+
+    写进 BUILD 目录（已被 .gitignore 忽略），不落仓库。
+    """
+    parts = [int(x) for x in re.findall(r"\d+", version)[:4]]
+    # PyInstaller 的 filevers / prodvers 必须是**四元组**：只给三元组会在
+    # 打包时报结构错误，所以补到 4 位（1.3.0 → (1, 3, 0, 0)）。
+    while len(parts) < 4:
+        parts.append(0)
+    v = tuple(parts)
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    path = build_dir / "version_info.txt"
+    path.write_text(
+        "VSVersionInfo(\n"
+        "  ffi=FixedFileInfo(\n"
+        f"    filevers={v}, prodvers={v},\n"
+        "    mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)\n"
+        "  ),\n"
+        "  kids=[\n"
+        "    StringFileInfo([StringTable('080404B0', [\n"
+        f"      StringStruct('FileVersion', '{version}'),\n"
+        f"      StringStruct('ProductVersion', '{version}'),\n"
+        "      StringStruct('ProductName', 'Mirror_export'),\n"
+        "      StringStruct('FileDescription', 'GitHub 只读镜像导出工具'),\n"
+        "      StringStruct('InternalName', 'Mirror_export'),\n"
+        "      StringStruct('OriginalFilename', 'Mirror_export.exe'),\n"
+        "    ])]),\n"
+        "    VarFileInfo([VarStruct('Translation', [2052, 1200])])\n"
+        "  ]\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def remove_locked_artifact(path: Path) -> bool:
@@ -104,6 +157,9 @@ def main() -> int:
 
     DIST.mkdir(exist_ok=True)
 
+    version = _version()
+    version_file = _write_version_file(BUILD, version)
+
     args = [
         str(ROOT / "app_gui.py"),
         "--name", EXE_NAME,
@@ -114,6 +170,8 @@ def main() -> int:
         "--distpath", str(DIST),
         "--workpath", str(BUILD / "work"),
         "--specpath", str(BUILD),
+        # 版本资源：让 exe 属性里能看到版本（此前 GetFileVersionInfo 报错 1813）
+        "--version-file", str(version_file),
         # icons for window / taskbar
         "--icon", str(ROOT / "assets" / "icon.ico"),
         # runtime data next to _MEIPASS: viewer/* and assets icons

@@ -39,6 +39,11 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
+# 版本号**唯一来源**。User-Agent 与 exe 的文件版本资源都从它读，
+# 不要再在别处手写一份（历史上 User-Agent 就停在 1.0 没跟上，发版时
+# 无法从 exe 属性或网络请求判断「这是哪个版本」）。
+VERSION = "1.3.0"
+
 API = "https://api.github.com"
 MAX_RETRIES = 3
 BACKOFF = 2.0
@@ -911,7 +916,7 @@ def _transport_hint(err) -> str:
 def http_get(url: str, token: str | None, accept: str = "application/vnd.github+json"):
     headers = {
         "Accept": accept,
-        "User-Agent": "Mirror_export/1.0",
+        "User-Agent": f"Mirror_export/{VERSION}",
         "X-GitHub-Api-Version": "2022-11-28",
         # 请求 gzip：实测带宽降到 1/4~1/6（见 _gzip_decode 的注释）。
         # 解压统一在 _gzip_decode 里做，三个接入点缺一不可。
@@ -1475,7 +1480,7 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
     data = json.dumps(payload).encode("utf-8")
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "Mirror_export/1.0",
+        "User-Agent": f"Mirror_export/{VERSION}",
         "Content-Type": "application/json",
         # 同 http_get：GraphQL 响应同样支持 gzip，解压走 _gzip_decode
         "Accept-Encoding": "gzip",
@@ -1785,7 +1790,7 @@ def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -
     返回 (data, content-type)。失败时短暂退避重试。
     """
     headers = {
-        "User-Agent": "Mirror_export/1.0",
+        "User-Agent": f"Mirror_export/{VERSION}",
         "Accept": "image/*,*/*;q=0.8",
     }
     if token and _is_github_asset_host(url) and "jwt=" not in url.lower():
