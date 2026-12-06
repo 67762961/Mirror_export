@@ -25,7 +25,9 @@
 6. 点 **开始导出**
 7. 完成后点 **打开输出目录**，把整个文件夹拷进内网
 
-配置缓存文件：exe 同目录的 `gh_token_cache.json`（保存全部组合：仓库、输出目录、Token、选项）。
+配置缓存文件：默认在 **exe 同目录的 `gh_token_cache.json`**（保存全部组合：仓库、输出目录、Token、选项）。
+若该目录不可写（放在 `Program Files`、只读 U 盘等），会自动改用
+`%LOCALAPPDATA%\Mirror_export\gh_token_cache.json`，配置不会丢。
 旧版缓存（按 Token 平铺的格式）首次启动会**自动迁移**成组合，无需手动处理。
 
 界面小提示：`Enter` 直接开始导出（导出中或检查中只会提示「正在忙」，不会并发起第二个任务），
@@ -90,10 +92,11 @@ python build_exe.py
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "profiles": [
     {"name": "A项目-产品库", "repo": "ownerA/repoA", "out": "D:\\mirror\\repoA",
-     "token": "ghp_xxx", "max_prs": 80, "max_issues": 80, "max_commits": 100, "max_tags": 50,
+     "token_enc": "dpapi:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA...", "max_prs": 80,
+     "max_issues": 80, "max_commits": 100, "max_tags": 50,
      "skip_details": false, "include_contents": true, "force": true, "incremental": true,
      "last_used": "2026-10-12T07:33:18Z"}
   ],
@@ -101,7 +104,9 @@ python build_exe.py
 }
 ```
 
-> 注意：Token 在本文件中是**明文**，且每个组合各存一份，请勿把该文件拷给别人。
+> Token 用 **Windows DPAPI 加密**保存在 `token_enc` 里，绑定本机当前用户账户：
+> 把文件拷到别的机器或别的账户**解不开**，只会让该组合的 Token 变空、其他字段照常可用。
+> 在不支持 DPAPI 的平台（非 Windows）上会如实退回明文 `token` 字段。
 
 导出包内：`data/*.js` + `assets/.index.json`（文件/图片 blob sha、正文外链图 `ext:<url>`，用于判断变化）。
 PR / Issue / Release 正文里的截图（如 `user-attachments`）会下载到 `assets/externals/`，映射写在 `meta.image_map`，内网可离线显示。
@@ -318,7 +323,7 @@ Start-Process C:\_TOOLS\Mirror_export\preview\index.html
 - 导出包不含认证信息，可安全拷入内网
 - 建议使用 fine-grained token 或 classic token，用完可撤销
 - GUI 里 Token 默认**掩码显示**，勾【显示明文】才看得到完整值
-- 本机 `gh_token_cache.json` 内的 Token 为明文保存（每个组合各一份），请勿把该文件拷给别人
+- 本机 `gh_token_cache.json` 内的 Token 用 **Windows DPAPI 加密**（`token_enc` 字段），绑定当前用户账户；拷到别的机器解不开，只会让该组合需要重填 Token
 - 需要清掉本机保存的 Token：点【清除缓存】（会连同所有组合一起删除），或直接删掉该 json 文件
 
 ## 定期更新建议
@@ -329,7 +334,7 @@ Start-Process C:\_TOOLS\Mirror_export\preview\index.html
 
 ## 跑自动化测试
 
-测试用标准库 `unittest`，**不联网**、不写项目目录，约 2 秒跑完。
+测试用标准库 `unittest`，**不联网**、不写项目目录，约 8 秒跑完。
 
 ```powershell
 # 在仓库根目录执行（含 export.py / fullcheck.py 的那一层）
@@ -338,9 +343,11 @@ Start-Process C:\_TOOLS\Mirror_export\preview\index.html
 
 期望最后一行是 `OK`（`OK (skipped=N)` 也属正常）。
 
-> **用例数会随解释器不同而变化，这是正常的**：`tests/test_notice_bar.py` 依赖 PyQt6，
-> 装没装 PyQt6 决定那批 UI 用例是**真正执行**还是**被跳过**（本机 3.11 环境 235 个，
-> 3.12 环境 223 个 + 1 skip）。所以判断标准是「`OK` 且 `FAILED` 为零」，**不要**拿总数当基线。
+> **用例数会随解释器与平台不同而变化，这是正常的**：`tests/test_notice_bar.py`
+> 与 `tests/test_window_states.py` 依赖 PyQt6，`tests/test_token_encryption.py` 的
+> DPAPI 用例依赖 Windows + pywin32，`tests/test_viewer_js.py` 依赖本机装了 `node`。
+> 条件不满足时那些用例**被跳过**而不是失败（本机 3.11 + PyQt6 + node 环境 466 个）。
+> 所以判断标准是「`OK` 且 `FAILED` 为零」，**不要**拿总数当基线。
 
 > **本机解释器注意**（实测，别照抄网上的写法）：
 >

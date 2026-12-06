@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -19,7 +20,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
+
+# DPAPI 是否可用。`win32crypt` 属于 pywin32，而本项目**必须保留 pywin32**
+# （qframelesswindow 的无边框窗口要 win32com.shell），所以不新增依赖。
+# 非 Windows（源码可能被 Linux 跑）时退回明文，不能因为 import 失败就整个崩。
+try:
+    import win32crypt as _win32crypt
+    _DPAPI_AVAILABLE = True
+except Exception:  # noqa: BLE001 - 缺 pywin32 时只用明文，不影响导出
+    _win32crypt = None
+    _DPAPI_AVAILABLE = False
+
+# DPAPI 的「附加熵」：同一个 Windows 账户下，别的程序也能调 CryptUnprotectData，
+# 带上它相当于再上一层应用级命名空间。它**不是密钥**（写在源码里、人人可见），
+# 只是避免密文被无关程序顺手解开。
+_DPAPI_ENTROPY = b"Mirror_export/gh_token_cache"
 MAX_PROFILES = 20
 
 # 一个「组合」= 仓库 + 输出目录 + Token + 数量上限 + 各选项开关
@@ -64,15 +80,68 @@ def app_root() -> Path:
 def exe_dir() -> Path:
     """程序所在目录：打包后是 exe 同目录，源码运行是项目目录。
 
-    组合缓存（`gh_token_cache.json`）就落在这里，**永远不进导出包**。
+    用于「跟着程序走的产物」：默认输出目录、日志另存为的起始位置。
+    **组合缓存不在这里**，见 `data_dir()`。
     """
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 
+def _dir_writable(d: Path) -> bool:
+    """真的写一个探针文件来判断目录可写。
+
+    为什么不用 `os.access`：Windows 上它对目录的判断不可靠——只读属性、
+    继承 ACL、UAC 虚拟化重定向都可能让它说谎，而这些正是我们最需要判准的场景
+    （Program Files、只读 U 盘）。
+    """
+    probe = d / ".mirror_write_probe"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        probe.write_bytes(b"x")
+        probe.unlink()
+        return True
+    except OSError:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _appdata_dir() -> Path:
+    """配置目录的回落位置。
+
+    Windows 用 `%LOCALAPPDATA%\\Mirror_export`（不是 Roaming：这份配置只对本机
+    有意义，别的机器解不开加密后的 Token，漫游过去反而制造困惑）；
+    其它平台退回 `~/.mirror_export`（源码可能被 Linux 跑）。
+    """
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or ""
+        if base:
+            return Path(base) / "Mirror_export"
+    return Path.home() / ".mirror_export"
+
+
+def data_dir() -> Path:
+    """配置目录：**exe 同目录优先，不可写时回落用户配置目录**。
+
+    两级回落的理由：
+    * 便携式部署是这个工具的核心场景之一（拷 U 盘、拷到另一台机器），缓存跟着
+      exe 走才符合直觉；
+    * 但 exe 放在 Program Files、只读 U 盘时同目录不可写，固定写在那里等于
+      「每次重启配置全丢」（`save_cache` 会如实返回 False，可用户没有别的选择）。
+
+    注意与 `exe_dir()` 的分界：**产物跟着 exe 走是对的，配置不该**。
+    """
+    here = exe_dir()
+    if _dir_writable(here):
+        return here
+    return _appdata_dir()
+
+
 # 本机组合缓存文件（仓库 + 输出目录 + Token + 数量上限 + 选项）
-TOKEN_CACHE_FILE = exe_dir() / "gh_token_cache.json"
+TOKEN_CACHE_FILE = data_dir() / "gh_token_cache.json"
 
 
 def mask_token(token: str) -> str:
@@ -81,6 +150,63 @@ def mask_token(token: str) -> str:
     if len(token) <= 12:
         return token[:4] + "••••" if token else ""
     return f"{token[:6]}…{token[-4:]}"
+
+
+def encrypt_token(token: str) -> str:
+    """把 Token 加密成 base64 字符串；不可加密时原样返回明文。
+
+    **为什么加密**：明文 PAT 的风险不在「被攻破」，在「被顺手带走」——README
+    教用户把 `dist/` 里的 exe 拷到外网机器，同目录的缓存会一起流出去。
+    DPAPI 绑定当前 Windows 用户账户，拷到别的机器解不开，正好符合这个场景。
+
+    失败一律**回落明文**而不是抛异常：加密只是加固，不能因为加固失败就让
+    「保存组合」这个主功能挂掉。
+    """
+    if not token or not _DPAPI_AVAILABLE:
+        return token
+    try:
+        blob = _win32crypt.CryptProtectData(
+            token.encode("utf-8"), "Mirror_export", _DPAPI_ENTROPY,
+            None, None, 0,
+        )
+        return "dpapi:" + base64.b64encode(blob).decode("ascii")
+    except Exception:  # noqa: BLE001 - 加密失败退回明文，不让主功能挂
+        return token
+
+
+def decrypt_token(stored: str) -> tuple:
+    """把缓存里的 Token 字段解成明文，返回 `(明文, 是否需要用户重填)`。
+
+    三种输入：
+    * `dpapi:` 前缀 → 密文，尝试解密；
+    * 其它非空字符串 → v2 旧格式的明文，原样返回（迁移由 `save_cache` 做）；
+    * 空 → 空串。
+
+    解密失败（换机器 / 换 Windows 用户 / 缓存被别的账户加密）时返回
+    `("", True)`：**只有 Token 置空，repo/out/上限/选项全部照常可用**。
+    不能抛异常——`load_cache` 的 `except` 会把整份缓存隔离成 `.bad`，
+    用户会看到「0 个组合」且不知原因。
+    """
+    stored = stored or ""
+    if not stored:
+        return "", False
+    if not stored.startswith("dpapi:"):
+        return stored, False          # v2 明文，直接可用
+    if not _DPAPI_AVAILABLE:
+        return "", True
+    try:
+        blob = base64.b64decode(stored[len("dpapi:"):].encode("ascii"))
+        plain = _win32crypt.CryptUnprotectData(
+            blob, _DPAPI_ENTROPY, None, None, 0,
+        )[1]
+        return plain.decode("utf-8"), False
+    except Exception:  # noqa: BLE001 - 解不开就当空，交给用户重填
+        return "", True
+
+
+def token_cache_is_encrypted() -> bool:
+    """当前平台能否加密 Token（界面据此决定是否提示「明文保存」）。"""
+    return _DPAPI_AVAILABLE
 
 
 def now_iso() -> str:
@@ -183,9 +309,12 @@ def migrate_v1(data: dict) -> dict:
 
 
 def load_cache() -> dict:
-    """读取本机组合缓存；自动把旧版格式迁移为 v2（写回一次）。
+    """读取本机组合缓存；自动把旧版格式迁移为当前版本（写回一次）。
 
     内容解析不出来时把原文件改名为 .json.bad 备份，不静默丢弃也不覆盖。
+
+    Token 在磁盘上是密文（`dpapi:` 前缀），**读进来就解成明文**——内存里
+    全程是明文，只有落盘那一步加密，业务代码拿到的 `profile["token"]` 语义不变。
     """
     empty = {"version": CACHE_VERSION, "profiles": [], "active": ""}
     try:
@@ -194,16 +323,21 @@ def load_cache() -> dict:
             if isinstance(data, dict):
                 if isinstance(data.get("profiles"), list):
                     profiles = [
-                        normalize_profile(p)
+                        _decode_profile_token(p)
                         for p in data["profiles"]
                         if isinstance(p, dict)
                     ]
                     profiles = [p for p in profiles if p.get("name")]
-                    return {
+                    result = {
                         "version": CACHE_VERSION,
                         "profiles": profiles,
                         "active": str(data.get("active") or ""),
                     }
+                    # v2 → v3：文件里还有明文 token 就顺手加密写回（一次性迁移）。
+                    # 写盘失败不影响本次读取——下次启动再迁。
+                    if _needs_token_migration(data):
+                        save_cache(result)
+                    return result
                 if isinstance(data.get("tokens"), list):
                     # 旧版：迁移后立刻落盘，保证只迁一次
                     migrated = migrate_v1(data)
@@ -215,6 +349,41 @@ def load_cache() -> dict:
     return empty
 
 
+def _decode_profile_token(raw: dict) -> dict:
+    """把一个磁盘上的 profile 解成内存态：`token_enc` → `token` 明文。
+
+    解密失败时 `token` 置空、其余字段照常保留。**不能让异常冒出去**：
+    `load_cache` 的 except 会把整份缓存隔离成 `.bad`。
+    """
+    p = dict(raw)
+    stored = p.pop("token_enc", None)
+    needs_refill = bool(p.pop("token_needs_refill", False))
+    if stored is None:
+        # v2 明文格式：token 字段本身就是明文
+        p["token"] = str(p.get("token") or "")
+    else:
+        plain, failed = decrypt_token(str(stored))
+        p["token"] = plain
+        needs_refill = needs_refill or failed
+    out = normalize_profile(p)
+    if needs_refill:
+        # 纯内存标记（`normalize_profile` 不认它，`_encode_tokens` 也不写盘）
+        out["token_needs_refill"] = True
+    return out
+
+
+def _needs_token_migration(data: dict) -> bool:
+    """文件里是否还有未加密的明文 Token（v2 遗留）。"""
+    for p in data.get("profiles") or []:
+        if not isinstance(p, dict):
+            continue
+        if p.get("token_enc"):
+            continue
+        if str(p.get("token") or "").strip():
+            return True
+    return False
+
+
 def save_cache(data: dict) -> bool:
     """原子写出：先写临时文件再替换，避免写一半断电留下坏 JSON。
 
@@ -222,11 +391,14 @@ def save_cache(data: dict) -> bool:
     旧实现内部 `except Exception: pass` 吞掉所有写入错误（exe 放在 Program Files、
     只读 U 盘、磁盘满、被杀软锁文件等），GUI 却照样打印「组合已保存」，
     用户以为参数已持久化，重启后全部丢失且全程没有任何错误提示。
+
+    落盘时 Token **加密成 `token_enc`**，不写明文；内存里的 `token` 字段不入盘。
     """
+    payload = _encode_tokens(data)
     tmp = TOKEN_CACHE_FILE.with_name(TOKEN_CACHE_FILE.name + ".tmp")
     try:
         tmp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         os.replace(tmp, TOKEN_CACHE_FILE)
         return True
@@ -237,6 +409,32 @@ def save_cache(data: dict) -> bool:
         except Exception:
             pass
         return False
+
+
+def _encode_tokens(data: dict) -> dict:
+    """把内存态（明文 `token`）转成落盘态（密文 `token_enc`）。
+
+    `token_needs_refill` 是纯内存标记，不写盘。
+    """
+    out = dict(data)
+    profiles = []
+    for p in data.get("profiles") or []:
+        if not isinstance(p, dict):
+            continue
+        q = {k: v for k, v in p.items()
+             if k not in ("token", "token_enc", "token_needs_refill")}
+        plain = str(p.get("token") or "")
+        if plain:
+            enc = encrypt_token(plain)
+            if enc.startswith("dpapi:"):
+                q["token_enc"] = enc
+            else:
+                # 不支持加密的平台：如实写明文，不假装加密过
+                q["token"] = enc
+        profiles.append(q)
+    out["profiles"] = profiles
+    out["version"] = CACHE_VERSION
+    return out
 
 
 def quarantine_cache() -> str:

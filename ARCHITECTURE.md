@@ -79,8 +79,10 @@ Mirror_export/
 ├── data/                          开发/调试用数据样例
 ├── assets/                        图标与 README 配图
 ├── dist/
-│   ├── Mirror_export.exe          打包后的 GUI 导出工具
-│   └── gh_token_cache.json        本机组合缓存：仓库+输出目录+Token+选项（不进导出包）
+│   └── Mirror_export.exe          打包后的 GUI 导出工具
+│                                  （本机组合缓存不在 dist 里定死：默认同目录，
+│                                   不可写时回落 %LOCALAPPDATA%\Mirror_export\，
+│                                   打包成功时会被 build_exe 清掉）
 └── _inspect_readme.py             辅助检查脚本
 ```
 
@@ -762,8 +764,10 @@ GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls
     也不把卡片压扁。可用高度装不下内容最小高度时先切紧凑档再夹取（顺序不能反）。
     窗口位置水平居中、垂直 1/4 偏上；坐标再夹一次到可用区域左上角，
     避免窗口比屏幕大时标题栏被推到屏外、拖不回来（实测 offscreen 下窗口能跑到 x=-266）。
-- 参数以**组合（profile）**为单位持久化到 exe 同目录 `gh_token_cache.json`：一个组合 = 仓库 + 输出目录 + Token + 数量上限 + 各选项开关；UI 下拉整体切换（`_apply_profile` 组合→控件），点「保存」/导出成功后写回（`_capture_profile` 控件→组合）。Token 为单行输入框，默认掩码显示，「显示明文」切换明文；真值存于 `_token_plain`，`_resolve_token` 负责把掩码还原成真值。
-  - 缓存结构 v2：`{"version":2, "profiles":[{name, repo, out, token, max_*, skip_details, include_contents, force, incremental, last_used}], "active": "<组合名>"}`，最多 20 个组合。
+- 参数以**组合（profile）**为单位持久化到 `gh_token_cache.json`：一个组合 = 仓库 + 输出目录 + Token + 数量上限 + 各选项开关；UI 下拉整体切换（`_apply_profile` 组合→控件），点「保存」/导出成功后写回（`_capture_profile` 控件→组合）。Token 为单行输入框，默认掩码显示，「显示明文」切换明文；真值存于 `_token_plain`，`_resolve_token` 负责把掩码还原成真值。
+  - **缓存文件位置**：`gui_core.data_dir()` 决定，**exe 同目录优先，不可写时回落 `%LOCALAPPDATA%\Mirror_export\`**。可写性靠真的写一个探针文件判断（`_dir_writable()`），不能用 `os.access`——Windows 上它对目录的判断受只读属性 / 继承 ACL / UAC 虚拟化影响。注意与 `exe_dir()` 的分界：**产物（默认输出目录、日志另存位置）跟着 exe 走是对的，配置不该**。
+  - 缓存结构 v3：`{"version":3, "profiles":[{name, repo, out, token_enc, max_*, skip_details, include_contents, force, incremental, last_used}], "active": "<组合名>"}`，最多 20 个组合。
+  - **Token 在磁盘上是密文**（`token_enc`，`dpapi:` 前缀，Windows DPAPI 绑定当前用户账户）。内存里全程明文：`load_cache` 解密、`save_cache` 加密只在读写边界发生，业务代码拿到的 `profile["token"]` 语义不变。v2 的明文 `token` 读出来直接用并顺手加密写回（一次性迁移）。解密失败（换机器/换用户）只把该组合 Token 置空并标 `token_needs_refill`（纯内存标记，不落盘），`repo`/`out`/上限/选项全部照常可用——**不能抛异常**，否则 `load_cache` 的 `except` 会把整份缓存隔离成 `.bad`。非 Windows 平台如实写明文 `token`，不假装加密过。
   - `load_cache()` 兼容 v1（`{"tokens":[...], "last_repo", "last_out"}`），检测到旧结构时调用 `gui_core.migrate_v1` 转成组合并立即写回，旧数据不删除。
   - 组合的增删改查为 `list_profiles` / `get_profile` / `upsert_profile` / `delete_profile` / `rename_profile` / `active_profile`。
   - `gui_core.migrate_v1` 的要点：用**已生成条数**（`first = not profiles`）而非原始下标判断「首条」，因为 `tokens` 前几项可能因非 dict / 空 token 被 `continue` 跳过；v1 若已含 `max_*` / `skip_details` / `include_contents` / `force` 等字段则一并继承，不退回默认值；重名用 `名称 (2)`、`名称 (3)` 递增去重。
@@ -956,6 +960,16 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 - 打包 exe：PyInstaller 打包 `app_gui.py`，并把 `viewer/`、`export.py`、`assets` 图标一并打入；运行时 `sys.frozen` 为真，资源目录为 `_MEIPASS`；
   - `build_exe.py` 会先做**界面依赖自检**（`find_spec("PyQt6" / "qfluentwidgets" / "qframelesswindow")`），
     缺包直接报错退出 —— 否则会打出一个「双击就闪退、用户完全看不出原因」的 exe。
+  - **版本号只有一个来源**：`export.VERSION`。三处 `User-Agent` 与 `build_exe.py` 的
+    `--version-file` 都从它读；版本资源脚本在 `BUILD` 目录临时生成（不入库），
+    `filevers` 补成四元组（`1.3.0 → (1,3,0,0)`），否则 PyInstaller 会在打包时结构报错。
+  - `--hidden-import` 必须**显式**列出 `fullcheck`、7 个 `ui.*` 与 `win32crypt`：
+    前两者靠静态 import 被发现，而它们的 import 都被 `try/except` 包成「可缺省」，
+    将来改成 `importlib.import_module` 就会静默漏包；`win32crypt` 是 DPAPI 加密
+    Token 用的，pywin32 只把「被 import 到的子模块」打进包，不声明就不在包里。
+  - **产物目录清理**：打包成功（`exe.exists()` 为真）后调 `_purge_token_cache(DIST)`
+    删掉 `gh_token_cache.json*`。位置必须在成功分支 —— 放在 `run(args)` 后面会在
+    PyInstaller 失败时把用户本机的组合缓存白删。删不掉（文件被占用）只告警不失败。
   - Qt 侧要显式排除用不到的重依赖（`numpy` / `scipy` / `pandas` / `matplotlib` / `PIL` / `cv2` /
     `tkinter` / `PyQt6.QtQuick` / `QtQml` / `QtMultimedia` / `QtWebEngine*` / `QtPdf` / `QtDesigner`），
     **但必须保留 pywin32（`win32com`）**：`qframelesswindow` 的无边框窗口要 `win32comext.shell`，
@@ -1069,7 +1083,7 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 3. 查看器必须继续兼容 `file://`：禁止依赖 `fetch` 拉本地 JSON，必须使用 `data/*.js` 脚本注入。
 3.1 **新增 `viewer/` 下的文件时，必须同步 `export.copy_viewer()` 的白名单**（如 `js/gitgraph.js`），否则导出包缺文件、内网打开即报错；`build_exe.py` 用 `--add-data` 整目录打包 `viewer/`，无需改动。
 4. 新增 CLI 参数时：在 `export.main()` 注册、在 GUI `_collect_args` 映射（若 GUI 需要）、在 README/ARCHITECTURE 同步。
-5. 改 Token 缓存格式时，保持 `gh_token_cache.json` 可读、可清除，且永不进入导出输出目录；新增字段须给默认值，并保证旧版（v1 按 Token 平铺）能被 `gui_core.migrate_v1` 迁移，不得丢弃用户已存的 Token。
+5. 改 Token 缓存格式时，保持 `gh_token_cache.json` 可读、可清除，且永不进入导出输出目录；新增字段须给默认值，并保证旧版（v1 按 Token 平铺、v2 明文 `token`）都能迁移，不得丢弃用户已存的 Token。**Token 落盘必须是密文**（`token_enc`）；解密失败只置空该组合的 Token 并标记 `token_needs_refill`，不得让整份缓存被判为损坏。
 6. 回归验证建议：
    - 无网打开 `preview/index.html` 检查查看器；
    - 对同一输出目录连续跑两次增量导出，确认缓存命中日志；

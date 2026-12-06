@@ -31,6 +31,16 @@ gh-mirror-*/
 # 误入的其他项目 README 配图
 assets/Readme/
 
+# 会话临时产物（.dsh-scratch 是本项目约定的临时目录，落在仓库根时不该入库）
+.dsh-scratch/
+.tmp_maincheck/
+
+# 测试与调试残留
+*.actual.png
+*.log
+.pytest_cache/
+*.orig
+
 # 系统 / 编辑器
 .DS_Store
 Thumbs.db

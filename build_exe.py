@@ -14,6 +14,7 @@
 from pathlib import Path
 import importlib.util
 import os
+import re
 import shutil
 import sys
 
@@ -51,6 +52,58 @@ def check_ui_dependencies() -> bool:
     print("  处理: pip install PyQt6 PyQt6-Fluent-Widgets", file=sys.stderr)
     print("  （打包必须在装有这些包的解释器里跑；源码运行同样需要它们）", file=sys.stderr)
     return False
+
+
+def _version() -> str:
+    """读版本号；**唯一来源是 `export.VERSION`**。
+
+    这里不写第二份常量：发版时改一处忘一处，exe 属性与 User-Agent 就会对不上。
+    用 import 而不是解析源码文本，顺带保证「打包脚本与导出核心用的是同一个数」。
+    """
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import export  # noqa: E402 - 必须在补 sys.path 之后
+    return str(export.VERSION)
+
+
+def _write_version_file(build_dir: Path, version: str) -> Path:
+    """生成 PyInstaller 的 Windows 版本资源脚本，返回文件路径。
+
+    为什么生成而不是手工维护一个 .txt：版本号只有 `export.VERSION` 一个来源，
+    手工维护第二份必然分叉（否则发版时改一处忘一处）。
+
+    写进 BUILD 目录（已被 .gitignore 忽略），不落仓库。
+    """
+    parts = [int(x) for x in re.findall(r"\d+", version)[:4]]
+    # PyInstaller 的 filevers / prodvers 必须是**四元组**：只给三元组会在
+    # 打包时报结构错误，所以补到 4 位（1.3.0 → (1, 3, 0, 0)）。
+    while len(parts) < 4:
+        parts.append(0)
+    v = tuple(parts)
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    path = build_dir / "version_info.txt"
+    path.write_text(
+        "VSVersionInfo(\n"
+        "  ffi=FixedFileInfo(\n"
+        f"    filevers={v}, prodvers={v},\n"
+        "    mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)\n"
+        "  ),\n"
+        "  kids=[\n"
+        "    StringFileInfo([StringTable('080404B0', [\n"
+        f"      StringStruct('FileVersion', '{version}'),\n"
+        f"      StringStruct('ProductVersion', '{version}'),\n"
+        "      StringStruct('ProductName', 'Mirror_export'),\n"
+        "      StringStruct('FileDescription', 'GitHub 只读镜像导出工具'),\n"
+        "      StringStruct('InternalName', 'Mirror_export'),\n"
+        "      StringStruct('OriginalFilename', 'Mirror_export.exe'),\n"
+        "    ])]),\n"
+        "    VarFileInfo([VarStruct('Translation', [2052, 1200])])\n"
+        "  ]\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def remove_locked_artifact(path: Path) -> bool:
@@ -104,6 +157,9 @@ def main() -> int:
 
     DIST.mkdir(exist_ok=True)
 
+    version = _version()
+    version_file = _write_version_file(BUILD, version)
+
     args = [
         str(ROOT / "app_gui.py"),
         "--name", EXE_NAME,
@@ -114,15 +170,36 @@ def main() -> int:
         "--distpath", str(DIST),
         "--workpath", str(BUILD / "work"),
         "--specpath", str(BUILD),
+        # 版本资源：让 exe 属性里能看到版本（此前 GetFileVersionInfo 报错 1813）
+        "--version-file", str(version_file),
         # icons for window / taskbar
         "--icon", str(ROOT / "assets" / "icon.ico"),
         # runtime data next to _MEIPASS: viewer/* and assets icons
         "--add-data", f"{ROOT / 'viewer'}{';' if sys.platform == 'win32' else ':'}viewer",
         "--add-data", f"{ROOT / 'assets' / 'icon.ico'}{';' if sys.platform == 'win32' else ':'}assets",
         "--add-data", f"{ROOT / 'assets' / 'icon-256.png'}{';' if sys.platform == 'win32' else ':'}assets",
-        # 本项目的模块：export / gui_core / ui.* 都是运行时动态导入，显式声明更稳
+        # 本项目的模块：export / gui_core / ui.* 都是运行时动态导入，显式声明更稳。
+        #
+        # `fullcheck` 与 7 个 `ui.*` 目前靠**静态 import** 被 PyInstaller 发现
+        # （ui/window.py 与 export.py 里那两处 `import fullcheck`），而它们都被
+        # `try/except` 包成「可缺省」——一旦将来改成 importlib.import_module，
+        # 就会**静默漏包**：不报错，只在用户点「检查全量」时丢功能。显式声明
+        # 的成本是几行字符串，收益是消灭这一类静默回归。
         "--hidden-import", "export",
         "--hidden-import", "gui_core",
+        "--hidden-import", "fullcheck",
+        "--hidden-import", "ui",
+        "--hidden-import", "ui.window",
+        "--hidden-import", "ui.panels",
+        "--hidden-import", "ui.widgets",
+        "--hidden-import", "ui.theme",
+        "--hidden-import", "ui.theme_manager",
+        "--hidden-import", "ui.icons",
+        # `win32crypt` 是 DPAPI 加密 Token 用的（gui_core）。pywin32 里只有被
+        # import 到的子模块才会进包：qframelesswindow 拉进来的是 win32com.shell，
+        # win32crypt 没人 import 就**不在包里**（实测旧 exe 的 PYZ 里没有它），
+        # 于是加密功能会在打包后直接崩。这里必须显式声明。
+        "--hidden-import", "win32crypt",
     ]
     for mod in EXCLUDE_MODULES:
         args += ["--exclude-module", mod]
@@ -143,9 +220,42 @@ def main() -> int:
             print("ERROR: exe not found", file=sys.stderr)
             return 1
         exe = found[0]
+
+    # ---- 成功分支：清理不该随产物分发的东西 ----
+    # 位置很关键：必须放在「exe 确认存在」之后。放到 run(args) 后面会在
+    # PyInstaller 失败时也执行，把用户本机的组合缓存白删了。
+    removed = _purge_token_cache(DIST)
+    if removed:
+        print(f"已移除产物目录里的 Token 缓存：{', '.join(removed)}")
+
     print(f"OK: {exe}")
     print(f"Size: {exe.stat().st_size / 1024 / 1024:.2f} MB")
+    print(f"Version: {version}")
     return 0
+
+
+def _purge_token_cache(dist: Path) -> list:
+    """清掉产物目录里的本机凭据，返回被移除的文件名列表。
+
+    README 让用户把 `dist/Mirror_export.exe` 拷到外网机器；若整个目录被压缩
+    分发，同目录的 `gh_token_cache.json`（明文或密文）会一起流出去。
+
+    这是**发版卫生**问题，不是构建正确性问题：删不掉（文件被占用、权限不足）
+    时只告警不失败——exe 已经成功产出，不该因为清不掉一个旁路文件而返回非 0。
+    """
+    targets = ("gh_token_cache.json", "gh_token_cache.json.bad")
+    removed = []
+    for name in targets:
+        p = dist / name
+        if not p.exists():
+            continue
+        try:
+            p.unlink()
+            removed.append(name)
+        except OSError as e:
+            print(f"警告: 无法移除 {p}（{e}）——请手工删除，勿随产物分发",
+                  file=sys.stderr)
+    return removed
 
 
 if __name__ == "__main__":

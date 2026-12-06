@@ -42,8 +42,21 @@ def _discover_real_pkgs(limit=2):
 REAL_PKGS = _discover_real_pkgs()
 
 
+def _skip_unless_real_pkgs(reason="本机没有足够的真实镜像包"):
+    """两个用例都要**至少两个**真实包。
+
+    为什么不能只写 `all(p.exists() for p in REAL_PKGS)`：`REAL_PKGS` 为空时
+    `all([]) == True`，守卫反而成立 → 不跳过 → 用例体里 `REAL_PKGS[0]` 直接
+    `IndexError`。本机因为 `D:/_TOOLS/Mirrors` 恰好有包而一直是绿的，换台机器
+    或 CI 必红。必须显式要求 `len >= 2`（`test_re_register_keeps_existing_order`
+    用到 `REAL_PKGS[0]` 与 `[1]`，只有一个包同样会越界）。
+    """
+    return unittest.skipUnless(
+        len(REAL_PKGS) >= 2 and all(p.exists() for p in REAL_PKGS), reason)
+
+
 class RealPackageRegistrationTest(unittest.TestCase):
-    @unittest.skipUnless(all(p.exists() for p in REAL_PKGS), "本机没有真实镜像包")
+    @_skip_unless_real_pkgs()
     def test_register_two_real_packages(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "hubroot"
@@ -77,7 +90,7 @@ class RealPackageRegistrationTest(unittest.TestCase):
                 for d in ("meta", "prs", "issues"):
                     self.assertTrue((root / name / "data" / f"{d}.js").exists(), f"{name}/{d}")
 
-    @unittest.skipUnless(all(p.exists() for p in REAL_PKGS), "本机没有真实镜像包")
+    @_skip_unless_real_pkgs()
     def test_re_register_keeps_existing_order(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "hubroot"
