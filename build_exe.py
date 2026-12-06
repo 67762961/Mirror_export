@@ -178,9 +178,28 @@ def main() -> int:
         "--add-data", f"{ROOT / 'viewer'}{';' if sys.platform == 'win32' else ':'}viewer",
         "--add-data", f"{ROOT / 'assets' / 'icon.ico'}{';' if sys.platform == 'win32' else ':'}assets",
         "--add-data", f"{ROOT / 'assets' / 'icon-256.png'}{';' if sys.platform == 'win32' else ':'}assets",
-        # 本项目的模块：export / gui_core / ui.* 都是运行时动态导入，显式声明更稳
+        # 本项目的模块：export / gui_core / ui.* 都是运行时动态导入，显式声明更稳。
+        #
+        # `fullcheck` 与 7 个 `ui.*` 目前靠**静态 import** 被 PyInstaller 发现
+        # （ui/window.py 与 export.py 里那两处 `import fullcheck`），而它们都被
+        # `try/except` 包成「可缺省」——一旦将来改成 importlib.import_module，
+        # 就会**静默漏包**：不报错，只在用户点「检查全量」时丢功能。显式声明
+        # 的成本是几行字符串，收益是消灭这一类静默回归。
         "--hidden-import", "export",
         "--hidden-import", "gui_core",
+        "--hidden-import", "fullcheck",
+        "--hidden-import", "ui",
+        "--hidden-import", "ui.window",
+        "--hidden-import", "ui.panels",
+        "--hidden-import", "ui.widgets",
+        "--hidden-import", "ui.theme",
+        "--hidden-import", "ui.theme_manager",
+        "--hidden-import", "ui.icons",
+        # `win32crypt` 是 DPAPI 加密 Token 用的（gui_core）。pywin32 里只有被
+        # import 到的子模块才会进包：qframelesswindow 拉进来的是 win32com.shell，
+        # win32crypt 没人 import 就**不在包里**（实测旧 exe 的 PYZ 里没有它），
+        # 于是加密功能会在打包后直接崩。这里必须显式声明。
+        "--hidden-import", "win32crypt",
     ]
     for mod in EXCLUDE_MODULES:
         args += ["--exclude-module", mod]
