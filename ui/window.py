@@ -90,6 +90,12 @@ class MainWindow(FluentWindowBase):
         self._last_check: dict | None = None
         # 本轮是否在检查中：失败摘要只取本轮日志（与导出的 _run_log 同口径）
         self._checking = False
+        # 本轮是否在导出中：与 _checking 对称。不能只靠 worker.is_alive() ——
+        # 线程退出与 __DONE__ 被 _poll 消费之间还有一个轮询周期，那段时间里
+        # 控件仍是锁定态，但 is_alive() 已经是 False（实测能顶开第二个导出）。
+        self._exporting = False
+        # 上一条「正在忙」提示卡：Enter 的 QShortcut 开着自动重复，必须幂等
+        self._busy_bar = None
         # 本轮导出期间产生的人类可读日志（不含 __PROGRESS__ 机器行），
         # 用于失败时挑一句摘要放到状态栏，不必让用户翻整段 traceback
         self._run_log: list[str] = []
@@ -605,6 +611,7 @@ class MainWindow(FluentWindowBase):
             while True:
                 line = self.q.get_nowait()
                 if line == "__DONE__":
+                    self._end_export()
                     self.page.progress.set_done()
                     self.page.action.set_running(False)
                     self.page.open_btn.setEnabled(True)
@@ -616,9 +623,8 @@ class MainWindow(FluentWindowBase):
                     self._notify_success()
                 elif line == "__CHECK_DONE__":
                     self.page.progress.set_done()
-                    self._end_check()
+                    self._end_check()               # 已含 set_checking(False) → run_btn 恢复
                     self.page.open_btn.setEnabled(True)
-                    self.page.action.run_btn.setEnabled(True)
                     self._notify_check_done()
                 elif line == "__CHECK_STOPPED__":
                     # 检查中断：与导出中断同口径 —— 不报错、不算失败摘要
@@ -639,6 +645,7 @@ class MainWindow(FluentWindowBase):
                 elif line == "__STOPPED__":
                     # 用户中断：与失败**分开**处理——不弹错误条、不算失败摘要、
                     # 也不写组合快照（参数在导出期间本就锁定，来源是启动时的快照）。
+                    self._end_export()
                     self.page.progress.set_stopped()
                     self.page.action.set_running(False)
                     self.page.open_btn.setEnabled(True)
@@ -647,6 +654,7 @@ class MainWindow(FluentWindowBase):
                     self.page.status_label.setText("已中断 · 下次重新导出会走增量，已下载的资产会复用")
                     self._notify_stopped()
                 elif line == "__FAIL__":
+                    self._end_export()
                     self.page.action.set_running(False)
                     # 失败时也要放开「打开输出目录」：输出目录里往往已有部分产物，
                     # 用户需要进去看日志/半成品
@@ -795,13 +803,30 @@ class MainWindow(FluentWindowBase):
         for widget in self.param_widgets:
             widget.setEnabled(enabled)
 
-    # ---------- 全量检查 ----------
-    def _check_busy(self) -> bool:
-        """导出或检查是否有任一线程在跑。"""
-        export_busy = self.worker is not None and self.worker.is_alive()
-        check_busy = self.check_worker is not None and self.check_worker.is_alive()
-        return export_busy or check_busy
+    # ---------- 互斥判定 ----------
+    def _busy_kind(self) -> str:
+        """谁在占用工作线程：""（空闲）/ "export" / "check"。
 
+        导出与检查抢同一个 `self.q`、同一个进度条、同一个取消位，必须互斥。
+
+        **判定必须同时看标志位与线程存活**，只查一边都会留窗口期：
+
+        - 只查 `is_alive()`（旧实现的做法）：工作线程已退出、但终态信号还在
+          `self.q` 里没被 `_poll` 消费时，线程死了、控件却仍是锁定态。实测：
+          这个 80ms 轮询窗口里按 Enter 会顶开第二个工作线程，随后 `_poll` 消费掉
+          滞留的 `__DONE__`，界面被放回待机态 —— 而第二个导出正在跑。
+        - 只查标志位：`_end_check()` 之后标志已清、线程可能还在 `finally` 收尾。
+
+        返回字符串而不是 bool：调用方要按「谁在忙」给不同提示文案（见 `_notify_busy`），
+        而「再算一遍是谁」必然写成第二份判据 —— P1-3 就是两侧各写一份判据造成的。
+        """
+        if self._exporting or (self.worker is not None and self.worker.is_alive()):
+            return "export"
+        if self._checking or (self.check_worker is not None and self.check_worker.is_alive()):
+            return "check"
+        return ""
+
+    # ---------- 全量检查 ----------
     def _check_full(self) -> None:
         """「检查全量」：读现有镜像包，判断完整性，写 log/ 报告。
 
@@ -818,8 +843,9 @@ class MainWindow(FluentWindowBase):
         if export_mod is None:
             self._warn("错误", "未找到 export 模块，exe 打包可能不完整")
             return
-        if self._check_busy():
-            self._warn("正在忙", "已有导出或检查在进行，等它结束再试")
+        kind = self._busy_kind()
+        if kind:
+            self._notify_busy(kind)
             return
 
         page = self.page
@@ -887,6 +913,14 @@ class MainWindow(FluentWindowBase):
         self.check_worker = threading.Thread(target=run, daemon=True)
         self.check_worker.start()
 
+    def _end_export(self) -> None:
+        """导出收尾：清掉本轮标记（与 `_end_check()` 对称）。
+
+        必须在三个终态分支的**第一行**调用，和 `_end_check()` 同一位置 ——
+        任何一条分支漏了，守卫就会永远认为「还在导出」，用户只能重启程序。
+        """
+        self._exporting = False
+
     def _end_check(self) -> None:
         """检查收尾：清掉本轮标记并恢复控件（三选一终止分支都要走这里）。"""
         self._checking = False
@@ -914,10 +948,14 @@ class MainWindow(FluentWindowBase):
         if export_mod is None:
             self._warn("错误", "未找到 export 模块，exe 打包可能不完整")
             return
-        # 重入保护：导出中再次触发「开始导出」（Enter 快捷键 / 按钮）会并发起第二个
-        # 工作线程，两个 export() 同时写同一个输出目录。按钮在导出期间是禁用的，但
-        # Enter 走 QShortcut，不受按钮禁用态约束，必须在这里挡一道。
-        if self.worker is not None and self.worker.is_alive():
+        # 重入保护：导出/检查进行中再次触发「开始导出」（Enter 快捷键 / 按钮）会
+        # 并发起第二个工作线程，两个 export() 同时写同一个输出目录。按钮在运行期间
+        # 是禁用的，但 Enter 走 QShortcut，不受按钮禁用态约束，必须在这里挡一道。
+        # 守卫必须与检查侧（`_check_full`）用同一个判据 —— 两侧各写一份正是 P1-3 的成因。
+        kind = self._busy_kind()
+        if kind:
+            # 不静默 return：Enter 是隐式操作，按了没反应会被当成「卡住了」。
+            self._notify_busy(kind)
             return
         try:
             args = self._collect_args()
@@ -925,6 +963,7 @@ class MainWindow(FluentWindowBase):
             self._warn("参数不完整", str(e))
             return
 
+        self._exporting = True
         self.page.action.set_running(True)
         self.page.open_btn.setEnabled(False)
         self._set_profile_btns_state(False)
@@ -1016,6 +1055,25 @@ class MainWindow(FluentWindowBase):
         self.page.action.set_interrupting()
         self.page.status_label.setText("正在中断…")
         self._append_log("已请求中断，正在放弃当前步骤…")
+
+    def _notify_busy(self, kind: str) -> None:
+        """「正在忙」提示条：**同一时刻只留一条**。
+
+        Enter 的 QShortcut 开着自动重复（实测 `autoRepeat() == True`，Qt 默认值），
+        按住不放会连续触发 `activated`。每条提示活 2 秒，不收敛的话按住一会儿就叠出
+        一摞卡片，把日志区顶下去。所以这里记住上一次那条，重复触发先关掉。
+        """
+        text = {
+            "export": "正在导出，等它结束再操作",
+            "check": "正在检查，等它结束再导出",
+        }.get(kind, "已有任务在进行")
+        old = self._busy_bar
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        self._busy_bar = NoticeBar.info("正在忙", text, parent=self, duration=2000)
 
     def _notify_check_done(self) -> None:
         """检查完成提示条：**与导出完成/失败/中断同一条卡片**（`NoticeBar`）。
