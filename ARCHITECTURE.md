@@ -455,12 +455,41 @@ an exact remaining count"），剩 4 次就干等一小时完全没必要。
 | 状态 | 含义 | 触发条件 |
 |------|------|----------|
 | `complete` | 完整 | 远端总数拿到了，且本地不少 |
-| `incomplete` | 不完整 | 有确凿证据：撞上限 / 成功标记缺失 / 差集非空 / `tree.truncated` |
-| `unknown` | 无法判断 | 远端取不到，或旧包 `meta` 没有自述字段 |
+| `incomplete` | 不完整 | 有确凿证据：撞上限 / **开关已知为关时**的成功标记缺失 / 差集非空 / `tree.truncated` |
+| `unknown` | 无法判断 | 远端取不到，或旧包没记录当时的参数、而这一项恰好只能靠参数判 |
 | `skipped` | 已跳过 | 包是 `--skip-details` / `--no-contents` / `--no-assets` / `--no-branches` 导出的 |
 
 **为什么必须四态**：现网的历史包都没有 `meta.options` / `limits.tags`，二态判定
 会让新版一上线就把所有旧包标成「不完整」，用户从此不信这个按钮。
+
+**旧包的判定粒度（P1-4，改判定前必读）**：不能因为 `meta` 缺 `options` 就把五项一律
+判 `unknown`——那会把「664 条 commit 全部 `has_diff=true`」这种**正向证据**一起抹掉，
+等于把「知道」说成「不知道」（与第一条纪律同源的反向错误）。判据是**逐条目、按证据
+分级**的：
+
+1. 条目自带成功标记（`files_fetched=true` / `has_diff=true` / …）或带非空内容 → `complete`；
+2. 缺失只以「标记为 false / 键不存在」出现、而判断「跳过还是失败」所需的开关未知 → `unknown`；
+3. 只有开关**已知且为关**时，缺失才是确凿的 `incomplete`。
+
+| 条目 | 依赖的自述字段 | 缺该字段时 |
+|------|----------------|-------------|
+| `pr_details` / `commit_diffs` | `options.skip_details` | 有正向证据仍 `complete`；否则 `unknown` |
+| `pr_comments` | `options.skip_details` | `unknown`（旧版从不抓 PR 评论） |
+| `issue_comments` | `options.skip_details` | `comments==0` 仍 `complete`（上游权威值）；`comments>0` 无内容 → `unknown` |
+| `files` | `options.include_contents` + `limits.file_bytes` | `include_contents` 未知且一个文本都没有 → `unknown`；`file_bytes` 未知且确有缺失 → `unknown`；两者都已知时缺失才是 `incomplete` |
+| `images` / `body_images` | `options.no_assets` | 且 `assets/` 为空 → `unknown`；`assets/` 有文件 → 缺就是真缺。**两项各自独立判**：一项有缺不许把另一项的正向结论也拉成 `unknown` |
+| `branches` | `options.no_branches` | 有正向证据仍按条数判；`branches==0` 且开关未知 → `unknown`（不许判「漏了 N 个」——那是 `--no-branches` 导出过的典型形态，`--no-branches` 远早于 `meta.options` 存在） |
+| 条数类（`prs`/`issues`/`tags`/`releases`）+ `commits` 条数 | `limits` 里对应上限 | 状态不变（`local < remote` 是硬证据），只把「当前上限没撞到」改成「无法确认是否撞上限」 |
+
+**`commits` 的 `unknown` 成因不许被远端覆盖**：离线判「包里没有可定位的主干 tip」
+（`UC_PACKAGE`）之后，`apply_remote_totals` 只补 `remote` 数字，**保留原 `status` /
+`reason` / `unknown_cause`**。否则成因会被改写成 `UC_REMOTE`，`brief` 就会建议
+「联网再查」——而「包内没有 tip」联网永远解决不了。
+
+判定所需的开关由 `collect_local_facts()` 的 `self_description` **逐字段三态**记录
+（`true` / `false` / `null` = 不知道）：`skip_details` / `include_contents` /
+`no_assets` / `no_branches` / `file_bytes`。现网 11 月的包**有 `limits`、没有 `options`**，
+只看「整块有没有自述」会把 limits 里已知的那部分也一并作废，所以粒度必须是逐字段。
 
 **两套完整性分开算，不许混成一个分数**：
 
@@ -473,6 +502,21 @@ an exact remaining count"），剩 4 次就干等一小时完全没必要。
 （`graph.refs.branches[默认分支]`），不是远端 HEAD。拿 HEAD 去比，远端每推一次
 本地就「少一堆文件」——那是假缺失，会把用户骗去重导一遍。
 
+**提交缺口有两种「不全」，必须分开说**：`diff_commits()` 单次最多翻
+`COMPARE_MAX_PAGES × COMPARE_PER_PAGE`（5×100）条。
+
+- `capped=true`：翻到**页上限**还没翻完 → 真实缺口**可能更多**，报告不能说「正好 500 条」；
+- `MISSING_KEEP=50`：清单只列前 50 条，但**总数是准的**。
+
+`truncated` 保留为两者的总开关（「这份清单不完整」），`capped` 是新增的细分字段。
+`total_commits` 缺失时**不能**用 `len(missing)` 当总数去比——那是恒等式，永远判不出截断。
+
+**远端差集不得覆盖 `skipped`**：`--no-contents` / `--no-assets` 导出的包，远端当然
+有本地没有的文件与图，那是选项决定的、不是洞。四态纪律②对**所有**合并路径成立
+（`apply_remote_totals` 与 `apply_diffs` 都要守）。反过来 `unknown → incomplete` 是
+**允许**的升级：一旦拿到「远端有、本地没有」的具体路径，就是确凿证据。
+同理，「远端树全部覆盖」这句只对 `complete` 追加：`skipped` 与 `unknown` 都不能说。
+
 **远端总数的接口选择**：`/issues` 是**游标分页**（`after=…`），实测响应里没有
 `Link: rel="last"`，所以 issues 总数只能走 GraphQL `issues.totalCount`；
 GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls`、`/tags`、
@@ -484,7 +528,8 @@ GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls
 |------|------|
 | `repo` / `checked_at` / `schema` | 仓库、检查时间、报告结构版本 |
 | `baseline.local_tip` / `remote_head` / `exported_at` / `offline_only` | 比对基准；`offline_only` 为真表示没联网 |
-| `items[]` | `key` / `label` / `unit` / `local` / `remote` / `status` / `reason` / `missing` / `missing_count` / `hint` / `fix_param` / `fix_value` |
+| `baseline.self_description` | 哪些「当时的参数」能确定读出：`limits` / `options` / `skip_details` / `include_contents` / `no_assets` / `no_branches` / `file_bytes`，**未知为 `null`** |
+| `items[]` | `key` / `label` / `unit` / `local` / `remote` / `status` / `reason` / `missing` / `missing_count` / `hint` / `fix_param` / `fix_value` / `unknown_cause` |
 | `summary` | 总状态 + `incomplete` / `unknown` / `skipped` / `complete` 四组键名 |
 | `brief` | **两句话总结**：`level`（`warn` / `info` / `success`）+ `lines`（1~2 句） |
 
@@ -498,7 +543,13 @@ GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls
 `pr_details` `pr_comments` `issue_comments` `commit_diffs` `files` `images` `body_images`。
 `missing` 最多留 50 条（`MISSING_KEEP`），再多就该直接「重导一轮」而不是列清单。
 
-`SCHEMA_VERSION` 记录报告结构版本（当前 **2**；1→2 就是新增 `pr_comments`）。
+`items[].unknown_cause` 只在 `status == unknown` 时出现，取值 `remote`（远端取不到）/
+`legacy`（旧包无自述或旧版从未抓这类内容）/ `package`（包内缺判定基准）。
+`brief()` 据它决定第二句说「联网再查」还是「重导一次」——**两种动作完全不同**，
+旧包缺的是当时的参数，联网再查一百次也查不出来。
+
+`SCHEMA_VERSION` 记录报告结构版本（当前 **3**；1→2 新增 `pr_comments`，2→3 是旧包
+证据分级——追加 `baseline.self_description` 与 `items[].unknown_cause`，**纯追加**）。
 外部脚本按 `key` 索引 `items`、忽略不认识的 key 即可，不要按数组下标取。
 
 **报告不进 `data/`**：`manifest.json`、`viewer/index.html` 的 script 顺序、hub 统计

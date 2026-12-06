@@ -9,15 +9,30 @@
 - 联网半边：拿远端当前总数与本地条数比，判断是不是被 `--max-prs` 这类
   上限截断，并列出具体缺了哪几条。
 
-三态模型（**核心纪律**：不许把「不知道」说成「不完整」）：
+四态模型（**核心纪律**：不许把「不知道」说成「不完整」，**也不许把「知道」
+说成「不知道」**）：
 
 - ``complete``   远端总数拿到了，且本地不少；
-- ``incomplete`` 有确凿证据：撞上限 / 成功标记缺失 / 差集非空 / 树被截断；
-- ``unknown``    远端取不到，或旧包 meta 没有自述字段，判不了；
+- ``incomplete`` 有确凿证据：撞上限 / **开关已知为关时**的成功标记缺失 / 差集非空 / 树被截断；
+- ``unknown``    远端取不到，或**旧包没记录当时的参数、而这一项恰好只能靠参数判**；
 - ``skipped``    包是带 `--skip-details` 这类选项导出的，该项本来就不抓。
 
-为什么必须有三态：现网的历史包都没有 `meta.options` / `limits.tags`，
+为什么必须四态：现网的历史包都没有 `meta.options` / `limits.tags`，
 二态判定会让新版一上线就把所有旧包标成「不完整」，用户从此不信这个按钮。
+
+**旧包判定按证据分级，不按「有没有自述块」一刀切**（P1-4 的修法）：
+
+1. 条目自带成功标记（``files_fetched=true`` / ``has_diff=true`` / …）或带非空内容
+   → ``complete``。旧包里的 664 条 ``has_diff=true`` 就是这种**正向证据**，不能因为
+   「缺 ``options``」把它一起抹成「无法判断」——那是把「知道」说成「不知道」，
+   与第一条纪律同源的反向错误。
+2. 缺失只以「标记为 false / 键不存在」的形式出现，而判断该缺究竟出自「用户跳过」
+   还是「抓取失败」所需的开关又未知 → ``unknown``。
+3. 只有开关**已知且为关**时，缺失才是确凿的 ``incomplete``。
+
+粒度是**逐条目、逐字段**（``collect_local_facts()`` 的 ``self_description``），
+不是「整块 meta 有没有 options」：现网 11 月的包都有 ``limits``、都没有
+``options``，只看整块会把 limits 里已知的那部分也一并作废。
 
 本模块**只做判定与报告**，不做补拉：缺失项的修复交给下一次导出（增量导出会
 累积缓存）。AGENTS.md 明确禁止在第二处再写一份下载口径。
@@ -32,11 +47,18 @@ from pathlib import Path
 
 import export as ex
 
-# --- 判定结果的三态 + 一个「主动跳过」 ---
+# --- 判定结果的四态 + 一个「主动跳过」 ---
 ST_COMPLETE = "complete"
 ST_INCOMPLETE = "incomplete"
 ST_UNKNOWN = "unknown"
 ST_SKIPPED = "skipped"
+
+# `unknown` 的**成因**：界面与报告要据此给出「下一步做什么」，而两种动作完全不同
+# （远端取不到 → 联网再查；旧包没记录参数 → 用新版本重导）。让界面从中文 reason
+# 里正则抠字既不可靠也不好测，所以做成结构化字段，与 `fix_param` 同一思路。
+UC_REMOTE = "remote"      # 远端取不到（网络 / 权限 / GraphQL 与 REST 都失败）
+UC_LEGACY = "legacy"      # 旧包没记录当时的参数，或旧版从不抓这类内容
+UC_PACKAGE = "package"    # 包内缺判定基准（例如没有可定位的主干 tip）
 
 # 报告里的固定条目（顺序即展示顺序）
 ITEM_ORDER = [
@@ -67,13 +89,17 @@ MISSING_KEEP = 50
 
 def _item(key: str, *, local=None, remote=None, status=ST_UNKNOWN,
           reason: str = "", missing=None, hint: str = "",
-          fix_param: str = "", fix_value=None) -> dict:
+          fix_param: str = "", fix_value=None, unknown_cause: str = "") -> dict:
     """构造一个报告条目。字段固定，GUI 与 md 渲染都按这份结构读。
 
     `fix_param` / `fix_value` 是**结构化的补拉建议**（例如 `max_prs=29`），
     给「两句话总结」直接拼用；`hint` 仍是给人看的自然语言句子。
     两者分开是因为总结要的是「把什么设置到多少」，而从一句中文里抠参数
     既不可靠也不可测。
+
+    `unknown_cause` 只在 `status == ST_UNKNOWN` 时有意义，取值见 `UC_*`：
+    `brief()` 据它决定第二句说「联网再查」还是「重导一次」。
+    空串**不落键**，这样旧报告的字段集合保持不变（schema 只追加、不改形状）。
     """
     label, unit = ITEM_LABELS[key]
     missing = list(missing or [])
@@ -93,6 +119,8 @@ def _item(key: str, *, local=None, remote=None, status=ST_UNKNOWN,
     if fix_param:
         entry["fix_param"] = fix_param
         entry["fix_value"] = fix_value
+    if unknown_cause:
+        entry["unknown_cause"] = unknown_cause
     return entry
 
 
@@ -275,7 +303,81 @@ def check_images(data: dict, out: Path) -> dict:
         "missing_repo": missing_repo,
         "body_images": len(image_map),
         "missing_body": missing_body,
-        "assets_skipped": bool(options.get("no_assets")),
+        # 只认「明确写了 True」：缺 options 时要留给调用方判 unknown，
+        # 不能在这里先 `bool()` 成 False，否则旧包永远走不到「判不了」那条分支。
+        "assets_skipped": options.get("no_assets") is True,
+        "assets_present": _any_asset_file(assets),
+    }
+
+
+def _any_asset_file(assets: Path) -> bool:
+    """`assets/` 里是否**看起来**存过东西。
+
+    用途是区分「`--no-assets` 主动跳过」与「该下却没下」：旧包没记录 `no_assets`
+    时，这两者在数据上只差一个「assets 里有没有文件」。
+
+    判据是「索引非空 **或** 目录里存在任一非索引文件」，**刻意不做全量核对**：
+    - 只看索引不够：索引只收仓库树内的图，正文外链图落在 `externals/`、不进索引；
+    - 但只看文件也不够：目录里可能只剩 `.index.json` 而所有图都被删了。
+
+    因此这是**启发式**，不是精确核对：索引非空但图片文件已被删除时，
+    本函数仍然返回 True（即把「漏下」误判成「下过」）。这个方向是安全的 ——
+    它让该项落进 `incomplete`（宁可说缺）而不是 `unknown`（说判不了）。
+    真要精确核对，得逐个比对索引里的 path 与磁盘文件，代价是遍历整个目录树，
+    而这里只为一个「有没有下过」的粗判，不值得。
+
+    早退：命中第一个文件就返回，不做全目录统计（大包 assets 可达数千个）。
+    """
+    if ex.load_asset_index(assets.parent):
+        return True
+    try:
+        for p in assets.rglob("*"):
+            if p.is_file() and p.name != ".index.json":
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _bool_or_none(v):
+    """只认真正的 bool；其余一律 None（= 不知道）。
+
+    `bool("false")` 是 True —— 把「明确没跳过」读成「跳过了」，方向完全相反。
+    旧包可能被人手改过，宁可记成「不知道」也不能猜。
+    """
+    return v if isinstance(v, bool) else None
+
+
+def _self_description(meta: dict) -> dict:
+    """哪些「当时的参数」能从 meta 里确定地读出来（逐字段三态）。
+
+    **必须是逐字段、不是「整块 meta 有没有 options」**：现网 11 月的包都有
+    `limits`（老版本就在写）、都没有 `options`（#30 才加）。只看整块会把
+    limits 里已知的那部分也一并作废，反向抹掉证据。
+
+    取值三态：True / False / None（None = 不知道）。用 None 而不是「缺键」
+    表达未知，是不让下游误用 `.get()` 的默认值 —— 那正是 P1-4 的成因。
+
+    只登记判定真正需要的 5 个开关 + 2 个块级标记，不做通用反射：
+    多登记一个用不上的，就多一处「改了判据却忘了同步这里」。
+    """
+    limits = meta.get("limits") if isinstance(meta.get("limits"), dict) else {}
+    options = meta.get("options") if isinstance(meta.get("options"), dict) else {}
+    fb = limits.get("file_bytes")
+    return {
+        # 块级：报告里一眼看出「这个包是哪一代导出的」
+        "limits": bool(limits),
+        "options": bool(options),
+        # 决定「缺」是否可能出自主动跳过
+        "skip_details": _bool_or_none(options.get("skip_details")),
+        "include_contents": _bool_or_none(options.get("include_contents")),
+        "no_assets": _bool_or_none(options.get("no_assets")),
+        # `--no-branches` 比 meta.options 早得多（6f7a370 就有该开关，
+        # f528f3a 才开始写 options）：带它导出的旧包，branches=[] 与
+        # 「被 --max-branches 截断」在数据上不可区分，必须一起三态化。
+        "no_branches": _bool_or_none(options.get("no_branches")),
+        # 决定「应当缓存哪些文本」的分母
+        "file_bytes": fb if isinstance(fb, int) else None,
     }
 
 
@@ -293,6 +395,7 @@ def collect_local_facts(out: Path) -> dict:
         "meta": meta,
         "limits": meta.get("limits") or {},
         "options": meta.get("options") or {},
+        "self_description": _self_description(meta),
         "repo": meta.get("repo"),
         "default_branch": meta.get("default_branch") or "main",
         "local_tip": local_main_tip(data),
@@ -314,17 +417,30 @@ def offline_items(facts: dict) -> dict:
     """只靠本地事实就能落定的条目（键 → 报告条目）。
 
     这里**不给 remote 数字**，也不判「整体完整」：联网项由 C4/C5 补齐。
+
+    **旧包按证据分级判，不按「有没有自述块」一刀切**（见模块 docstring 三条纪律）。
+    所有判定都先问「这个项依赖的那个开关，我们知道吗」：
+    知道才敢下 `incomplete`，不知道只能 `unknown`；而条目自带的正向证据
+    （成功标记 / 非空内容）永远优先，哪怕 meta 里什么都没有。
     """
-    options = facts["options"]
     data = facts["data"]
-    limits = facts["limits"]
+    # `self_description` 以 facts 里那份为准；缺键时用 facts 的 limits / options 现算补上。
+    # 手工构造的 facts（测试、外部调用方）常常只给几键甚至只给 options，直接下标会
+    # KeyError —— 而这条兼容路径本来就是为这种调用方准备的，做一半等于没做。
+    sd = _self_description({"limits": facts.get("limits") or {},
+                            "options": facts.get("options") or {}})
+    sd.update(facts.get("self_description") or {})
+    known_skip = sd["skip_details"]        # True / False / None
     items = {}
 
-    # -- 详情空洞：成功标记缺失就是确凿的空洞 --
-    skip_details = bool(options.get("skip_details"))
-
+    # -- 详情空洞 --
+    # 三种 holes 必须分开看（旧包最容易被误判的地方）：
+    #   files_fetched=True / files 非空  → 抓到过（正向证据），根本不算 hole；
+    #   files_fetched=False             → 明确「本轮没抓」，可能是 --skip-details 也可能是失败；
+    #   两个键都没有                     → 键是后加的，旧包天生没有 → 更是「说不清」。
+    # 所以只有「跳过开关已知且为关」时，holes 才是确凿空洞。
     prs = data.get("prs") or []
-    if skip_details:
+    if known_skip is True:
         items["pr_details"] = _item("pr_details", local=len(prs), status=ST_SKIPPED,
                                     reason="导出时用了 --skip-details，本轮本就不抓 PR diff")
     else:
@@ -332,19 +448,28 @@ def offline_items(facts: dict) -> dict:
         # 「有非空 files」同样算抓到了，与导出侧的复用判据保持同一口径
         holes = [p.get("number") for p in prs if isinstance(p, dict)
                  and not p.get("files_fetched") and not p.get("files")]
-        items["pr_details"] = _item(
-            "pr_details", local=len(prs) - len(holes), remote=None,
-            status=ST_INCOMPLETE if holes else ST_COMPLETE,
-            reason=(f"{len(holes)} 个 PR 的 diff 没抓到（files_fetched=false），"
-                    "再导出一轮会补" if holes else "全部 PR 的 diff 都抓到了"),
-            missing=[str(n) for n in holes],
-        )
+        if holes and known_skip is None:
+            items["pr_details"] = _item(
+                "pr_details", local=len(prs) - len(holes), status=ST_UNKNOWN,
+                unknown_cause=UC_LEGACY,
+                reason=(f"{len(holes)} 个 PR 的 diff 没有成功标记，而本包没有记录"
+                        "当时的 --skip-details 参数，无法判断是跳过还是没抓到"),
+                hint="用新版本重导一次会写入该参数并补齐 PR diff",
+            )
+        else:
+            items["pr_details"] = _item(
+                "pr_details", local=len(prs) - len(holes), remote=None,
+                status=ST_INCOMPLETE if holes else ST_COMPLETE,
+                reason=(f"{len(holes)} 个 PR 的 diff 没抓到（files_fetched=false），"
+                        "再导出一轮会补" if holes else "全部 PR 的 diff 都抓到了"),
+                missing=[str(n) for n in holes],
+            )
 
     # -- PR 对话评论 --
     # **只认新键 pr_comments_fetched，绝不认旧的 comments_fetched**：
     # 旧实现（/pulls 列表没有 comments 字段 → 闸门恒假）给所有 PR 写过
     # 假的 comments_fetched=true，认它等于把「一条都没抓过」判成完整。
-    if skip_details:
+    if known_skip is True:
         items["pr_comments"] = _item("pr_comments", local=len(prs), status=ST_SKIPPED,
                                      reason="导出时用了 --skip-details，本轮本就不抓 PR 评论")
     else:
@@ -361,7 +486,16 @@ def offline_items(facts: dict) -> dict:
             else:
                 unconfirmed.append(p.get("number"))
 
-        if pholes:
+        if pholes and known_skip is None:
+            # 与 pr_details 同理：有评论却没内容，可能是 --skip-details 也可能是失败
+            items["pr_comments"] = _item(
+                "pr_comments", local=len(prs) - len(pholes), status=ST_UNKNOWN,
+                unknown_cause=UC_LEGACY,
+                reason=(f"{len(pholes)} 个 PR 有评论却没有内容，而本包没有记录"
+                        "当时的 --skip-details 参数，无法判断是跳过还是没抓到"),
+                hint="用新版本重导一次会写入该参数并补齐 PR 评论",
+            )
+        elif pholes:
             items["pr_comments"] = _item(
                 "pr_comments", local=len(prs) - len(pholes), status=ST_INCOMPLETE,
                 reason=f"{len(pholes)} 个 PR 的对话评论没抓到，再导出一轮会补",
@@ -374,6 +508,7 @@ def offline_items(facts: dict) -> dict:
             # 只能 unknown（四态纪律：不许把「不知道」说成「不完整」）。
             items["pr_comments"] = _item(
                 "pr_comments", local=len(prs) - len(unconfirmed), status=ST_UNKNOWN,
+                unknown_cause=UC_LEGACY,
                 reason=(f"{len(unconfirmed)} 个 PR 没有 PR 评论成功标记"
                         "（旧版导出从不抓取 PR 对话评论），无法判断"),
                 hint="再导出一轮会补齐 PR 评论并写入 pr_comments_fetched 标记",
@@ -385,7 +520,7 @@ def offline_items(facts: dict) -> dict:
             )
 
     issues = data.get("issues") or []
-    if skip_details:
+    if known_skip is True:
         items["issue_comments"] = _item("issue_comments", local=len(issues), status=ST_SKIPPED,
                                         reason="导出时用了 --skip-details，本轮本就不抓评论")
     else:
@@ -394,7 +529,8 @@ def offline_items(facts: dict) -> dict:
         # 关键：`/issues` 列表项的 comments 是**权威值**，0 就确定「本来没有评论」，
         # 此时哪怕没有 comments_fetched 标记也**不是洞** —— 老包（该标记是后加的）
         # 里的无评论条目天生没有标记，把它们判成不完整会让检查按钮从此不被信任。
-        # 只有「上游说有评论、本地却一条内容都没有」才是确凿空洞。
+        # 只有「上游说有评论、本地却一条内容都没有」才是值得追究的：开关未知时
+        # 它同样是「说不清」，已知且为关才是确凿空洞。
         def _confirmed(it: dict) -> bool:
             return bool(it.get("comments_fetched") or it.get("issue_comments"))
 
@@ -408,41 +544,64 @@ def offline_items(facts: dict) -> dict:
             else:
                 unmarked.append(it.get("number"))
 
-        if iholes:
-            reason = f"{len(iholes)} 个 Issue 有评论但没抓到（comments_fetched=false）"
-        elif unmarked:
-            # 说清「为什么没标记也算完整」，否则用户看到 missing=0 却reason 空会疑惑
-            reason = (f"全部 Issue 的评论都已确认（其中 {len(unmarked)} 条没有成功标记，"
-                      "但上游评论数为 0，无需抓取）")
+        if iholes and known_skip is None:
+            # 与 pr_details 同理：有评论却没内容，可能是 --skip-details 也可能是失败
+            items["issue_comments"] = _item(
+                "issue_comments", local=len(issues) - len(iholes), status=ST_UNKNOWN,
+                unknown_cause=UC_LEGACY,
+                reason=(f"{len(iholes)} 个 Issue 有评论却没有内容，而本包没有记录"
+                        "当时的 --skip-details 参数，无法判断是跳过还是没抓到"),
+                hint="用新版本重导一次会写入该参数并补齐评论",
+            )
         else:
-            reason = "全部 Issue 的评论都已确认"
-        items["issue_comments"] = _item(
-            "issue_comments", local=len(issues) - len(iholes),
-            status=ST_INCOMPLETE if iholes else ST_COMPLETE,
-            reason=reason,
-            missing=[str(n) for n in iholes],
-        )
+            if iholes:
+                reason = f"{len(iholes)} 个 Issue 有评论但没抓到（comments_fetched=false）"
+            elif unmarked:
+                # 说清「为什么没标记也算完整」，否则用户看到 missing=0 却reason 空会疑惑
+                reason = (f"全部 Issue 的评论都已确认（其中 {len(unmarked)} 条没有成功标记，"
+                          "但上游评论数为 0，无需抓取）")
+            else:
+                reason = "全部 Issue 的评论都已确认"
+            items["issue_comments"] = _item(
+                "issue_comments", local=len(issues) - len(iholes),
+                status=ST_INCOMPLETE if iholes else ST_COMPLETE,
+                reason=reason,
+                missing=[str(n) for n in iholes],
+            )
 
     commits = data.get("commits") or []
-    if skip_details:
+    if known_skip is True:
         items["commit_diffs"] = _item("commit_diffs", local=len(commits), status=ST_SKIPPED,
                                       reason="导出时用了 --skip-details，本轮本就不抓 commit diff")
     else:
-        # has_diff / files 任一为真即「抓到过」；两者皆空说明上轮失败或超预算
+        # has_diff / files 任一为真即「抓到过」；两者皆空说明上轮失败或超预算。
+        # 与 pr_details 同理：这些条目在旧包里既可能是「跳过」也可能是「失败」，
+        # 只有跳过开关已知且为关时才敢判 incomplete。
         choles = [c.get("sha") for c in commits if isinstance(c, dict)
                   and not c.get("has_diff") and not c.get("files")]
-        items["commit_diffs"] = _item(
-            "commit_diffs", local=len(commits) - len(choles),
-            status=ST_INCOMPLETE if choles else ST_COMPLETE,
-            reason=(f"{len(choles)} 条 commit 没有 diff（抓取失败或超出 --max-commit-diffs 预算）"
-                    if choles else "本轮 commit 的 diff 都已抓到"),
-            missing=[s for s in choles if s],
-            hint=("调大 --max-commit-diffs 再导一次" if choles else ""),
-            fix_param=("max_commit_diffs" if choles else ""),
-            fix_value=(len(commits) if choles else None),
-        )
+        if choles and known_skip is None:
+            items["commit_diffs"] = _item(
+                "commit_diffs", local=len(commits) - len(choles), status=ST_UNKNOWN,
+                unknown_cause=UC_LEGACY,
+                reason=(f"{len(choles)} 条 commit 没有 diff，而本包没有记录当时的"
+                        "--skip-details 参数，无法判断是跳过、失败还是超预算"),
+                hint="用新版本重导一次会写入该参数并补齐 commit diff",
+            )
+        else:
+            items["commit_diffs"] = _item(
+                "commit_diffs", local=len(commits) - len(choles),
+                status=ST_INCOMPLETE if choles else ST_COMPLETE,
+                reason=(f"{len(choles)} 条 commit 没有 diff（抓取失败或超出 --max-commit-diffs 预算）"
+                        if choles else "本轮 commit 的 diff 都已抓到"),
+                missing=[s for s in choles if s],
+                hint=("调大 --max-commit-diffs 再导一次" if choles else ""),
+                fix_param=("max_commit_diffs" if choles else ""),
+                fix_value=(len(commits) if choles else None),
+            )
 
     # -- 文件 --
+    # 判据顺序很重要：先判「确凿」（树被截断 / 明确跳过 / 没有缺失），
+    # 再判两个「分母不可信」的情形。反过来会把已经确凿的截断也说成「判不了」。
     f = facts["files"]
     if f["tree_truncated"]:
         items["files"] = _item("files", local=f["tree_blobs"], status=ST_INCOMPLETE,
@@ -450,44 +609,90 @@ def offline_items(facts: dict) -> dict:
     elif f["text_skipped"]:
         items["files"] = _item("files", local=f["tree_blobs"], status=ST_SKIPPED,
                                reason="导出时用了 --no-contents，只保留文件树")
-    elif f["missing_text"]:
+    elif not f["missing_text"]:
+        items["files"] = _item("files", local=f["contents"], remote=f["expect_text"],
+                               status=ST_COMPLETE,
+                               reason=f"文本 {f['contents']} / 应有 {f['expect_text']}，树 {f['tree_blobs']} 项")
+    elif f["contents"] == 0 and sd["include_contents"] is None:
+        # 一个文本都没有 + 开关未知：最可能就是 --no-contents 导出。
+        # 这条**必须排在 file_bytes 之前**：两者都「不知道」，但这句更能说明
+        # 「为什么一个都没有」，用户照着就能判断该不该重导。
+        items["files"] = _item(
+            "files", local=f["contents"], remote=f["expect_text"], status=ST_UNKNOWN,
+            unknown_cause=UC_LEGACY,
+            reason=("包里一个文本都没有缓存，但本包没有记录当时的 --no-contents 参数，"
+                    "无法判断是主动跳过还是没抓到"),
+            hint="用新版本重导一次会写入该参数并补齐文本",
+        )
+    elif sd["file_bytes"] is None:
+        # 阈值未知 →「应当缓存几个」这个分母本身就是猜的，不能拿它判缺。
+        # **有意偏保守**：即使 include_contents 已知为真（--no-contents 已排除），
+        # 「这个文本确实不在包里」虽是事实，但「它本来该不该缓存」取决于阈值
+        # （默认 400KB，大文件本来就不缓存）。贸然判缺会冤枉一批正常包，
+        # 所以这里宁可说「判不了」——误报不缺比误报缺安全。
+        items["files"] = _item(
+            "files", local=f["contents"], remote=f["expect_text"], status=ST_UNKNOWN,
+            unknown_cause=UC_LEGACY,
+            reason=(f"有 {len(f['missing_text'])} 个文本没缓存，但本包没有记录当时的"
+                    "--max-file-bytes 阈值，无法判断哪些本就该跳过"),
+            hint="用新版本重导一次会写入该阈值并补齐文本",
+        )
+    else:
         items["files"] = _item("files", local=f["contents"], remote=f["expect_text"],
                                status=ST_INCOMPLETE,
                                reason=f"应当缓存 {f['expect_text']} 个文本，实际只有 {f['contents']} 个",
                                missing=f["missing_text"])
-    else:
-        items["files"] = _item("files", local=f["contents"], remote=f["expect_text"],
-                               status=ST_COMPLETE,
-                               reason=f"文本 {f['contents']} / 应有 {f['expect_text']}，树 {f['tree_blobs']} 项")
 
     # -- 图片 --
+    # `assets_skipped` 只认「开关已知且为真」；旧包没记录 no_assets 时，
+    # 「有图却没下」与「--no-assets」在数据上不可区分，只能 unknown。
+    # 但 `assets/` 里只要有文件，就证明本轮开过下载 —— 缺的就是真缺。
+    #
+    # **两项各自独立判**：`images`（仓库树内图）与 `body_images`（正文外链图）
+    # 是两份不同的数据，缺失也各算各的。若把两者绑在同一个 if 里，只要任一项有缺
+    # 就会同时改成 unknown —— 那会把「仓库里本来就 0 张图」这种**不依赖任何开关的
+    # 正向结论**也判成「判不了」，正是本 PR 要修的「把知道说成不知道」。
     im = facts["images"]
-    if im["assets_skipped"]:
-        items["images"] = _item("images", local=0, status=ST_SKIPPED,
-                               reason="导出时用了 --no-assets，图片本就没下载")
-        items["body_images"] = _item("body_images", local=0, status=ST_SKIPPED,
-                                     reason="导出时用了 --no-assets")
-    else:
-        items["images"] = _item(
-            "images", local=im["repo_images"] - len(im["missing_repo"]), remote=im["repo_images"],
-            status=ST_INCOMPLETE if im["missing_repo"] else ST_COMPLETE,
-            reason=(f"{len(im['missing_repo'])} 张仓库图片缺失或与索引 sha 不符"
-                    if im["missing_repo"] else f"仓库图片 {im['repo_images']} 张全部就位"),
-            missing=im["missing_repo"],
-        )
-        items["body_images"] = _item(
-            "body_images", local=im["body_images"] - len(im["missing_body"]), remote=im["body_images"],
-            status=ST_INCOMPLETE if im["missing_body"] else ST_COMPLETE,
-            reason=(f"{len(im['missing_body'])} 张正文外链图缺失（meta.image_map 指向的文件不存在）"
-                    if im["missing_body"] else f"正文外链图 {im['body_images']} 张全部就位"),
-            missing=im["missing_body"],
-        )
+
+    def _image_item(key: str, total: int, missing: list, label: str,
+                    fill_reason: str) -> dict:
+        """按同一套证据分级构造 images / body_images 之一。
+
+        顺序：明确跳过 → 无缺失（正向结论，直接 complete）→ 开关未知且 assets 空
+        （说不清是跳过还是没下）→ 确凿缺失。
+        """
+        if im["assets_skipped"]:
+            return _item(key, local=0, status=ST_SKIPPED,
+                         reason="导出时用了 --no-assets，图片本就没下载")
+        if not missing:
+            return _item(key, local=total, remote=total, status=ST_COMPLETE,
+                         reason=f"{label} {total} 张全部就位")
+        if sd["no_assets"] is None and not im["assets_present"]:
+            return _item(
+                key, local=total - len(missing), remote=total, status=ST_UNKNOWN,
+                unknown_cause=UC_LEGACY,
+                reason=(f"有 {len(missing)} 张{label}不在本地，而 assets/ 是空的、"
+                        "本包也没有记录当时的 --no-assets 参数，无法判断是跳过还是没下"),
+                hint="用新版本重导一次会写入该参数并补齐图片",
+            )
+        return _item(key, local=total - len(missing), remote=total, status=ST_INCOMPLETE,
+                     reason=fill_reason, missing=missing)
+
+    items["images"] = _image_item(
+        "images", im["repo_images"], im["missing_repo"], "仓库图片",
+        f"{len(im['missing_repo'])} 张仓库图片缺失或与索引 sha 不符",
+    )
+    items["body_images"] = _image_item(
+        "body_images", im["body_images"], im["missing_body"], "正文外链图",
+        f"{len(im['missing_body'])} 张正文外链图缺失（meta.image_map 指向的文件不存在）",
+    )
 
     # -- 历史断链：纯离线，永远不会因远端前进而变红 --
     reached, gaps, at_root = facts["history"]
     if not facts["local_tip"]:
         items["commits"] = _item("commits", local=facts["counts"]["commits"], status=ST_UNKNOWN,
-                                 reason="包里没有可定位的主干 tip，无法判断历史是否完整")
+                                 reason="包里没有可定位的主干 tip，无法判断历史是否完整",
+                                 unknown_cause=UC_PACKAGE)
     elif gaps:
         items["commits"] = _item(
             "commits", local=reached, status=ST_INCOMPLETE,
@@ -660,16 +865,35 @@ def apply_remote_totals(items: dict, totals: dict, facts: dict) -> dict:
     """
     limits = facts.get("limits") or {}
     options = facts.get("options") or {}
+    # `self_description` 以 facts 里那份为准；缺键时用 facts 的 limits / options
+    # 现算补上。手工构造的 facts（测试、外部调用方）常常只给 options 而不给
+    # self_description，少了任何一键都会让三态判断直接 KeyError。
+    sd = _self_description({"limits": limits, "options": options})
+    sd.update(facts.get("self_description") or {})
 
     for key in ("prs", "issues", "tags", "releases", "branches"):
         local = facts["counts"].get(key, 0)
         remote = totals.get(key)
         current = items.get(key)
 
-        if key == "branches" and options.get("no_branches"):
-            items[key] = _item(key, local=local, remote=remote, status=ST_SKIPPED,
-                               reason="导出时用了 --no-branches，分支数据本就没导")
-            continue
+        if key == "branches":
+            # 三态：`--no-branches` 是主动跳过，但旧包没记录这个开关时，
+            # `branches=[]` 与「被 --max-branches 截断」在数据上不可区分 ——
+            # 判「漏了」并建议调 --max-branches 就是 P1-4 那类误报。
+            no_branches = sd["no_branches"]
+            if no_branches is True:
+                items[key] = _item(key, local=local, remote=remote, status=ST_SKIPPED,
+                                   reason="导出时用了 --no-branches，分支数据本就没导")
+                continue
+            if no_branches is None and local == 0:
+                items[key] = _item(
+                    key, local=local, remote=remote, status=ST_UNKNOWN,
+                    unknown_cause=UC_LEGACY,
+                    reason=("包里一个分支都没有，而本包没有记录当时的 --no-branches 参数，"
+                            "无法判断是主动跳过还是没导到"),
+                    hint="用新版本重导一次会写入该参数并补齐分支",
+                )
+                continue
         if current is not None and current["status"] == ST_INCOMPLETE:
             # 已经有了更硬的证据（目前只可能是别的规则判的），补上远端数就够
             current["remote"] = remote
@@ -678,6 +902,7 @@ def apply_remote_totals(items: dict, totals: dict, facts: dict) -> dict:
         if remote is None:
             items[key] = _item(
                 key, local=local, remote=None, status=ST_UNKNOWN,
+                unknown_cause=UC_REMOTE,
                 reason="拿不到远端总数（GraphQL 与 REST 兜底都没给出数字），无法判断是否完整",
             )
             continue
@@ -700,9 +925,19 @@ def apply_remote_totals(items: dict, totals: dict, facts: dict) -> dict:
                 fix_value=remote,
             )
         else:
+            # 状态保持 incomplete：`本地 < 远端` 本身是硬证据，与有没有记上限无关。
+            # 但「当前上限没撞到」是一句**断言了不知道的事**的话 —— 包没记录上限时
+            # 只能如实说「无法确认是否撞上限」。
+            # `limit_field` 为空说明这一项根本没有对应的上限开关，
+            # 此时「当前上限没撞到」同样是无依据的断言（当前不可达，
+            # 但改成 unknown 文案更安全，也不依赖 _COUNT_LIMIT_KEYS 的完整性）。
+            limit_known = (isinstance(limits.get(limit_field), int)
+                           if limit_field else False)
+            tail = ("（当前上限没撞到，可能是多轮之间新增的）" if limit_known
+                    else "（包里没记录当时的上限，无法确认是否撞上限）")
             items[key] = _item(
                 key, local=local, remote=remote, status=ST_INCOMPLETE,
-                reason=f"本地 {local} / 远端 {remote}，少 {gap}（当前上限没撞到，可能是多轮之间新增的）",
+                reason=f"本地 {local} / 远端 {remote}，少 {gap}{tail}",
                 hint="再导出一轮即可追平；增量不会重下已有内容",
                 fix_param=limit_field if limit_field else "",
                 fix_value=remote,
@@ -715,9 +950,17 @@ def apply_remote_totals(items: dict, totals: dict, facts: dict) -> dict:
     if cur is not None and cur["status"] == ST_INCOMPLETE:
         # 断链是硬证据，保留；把远端数字补上便于阅读
         cur["remote"] = remote_c
+    elif cur is not None and cur["status"] == ST_UNKNOWN:
+        # 离线已经判过「判不了」（例如包里没有可定位的主干 tip，UC_PACKAGE）：
+        # **保留原成因与 reason**，只补远端数字。
+        # 以前这里会被下面的 `remote_c is None` 重建，把成因改写成 UC_REMOTE，
+        # 于是 brief 建议「联网再检查」——而「包内没有 tip」联网永远解决不了，
+        # reason 还会断言「离线已确认历史无断链」，与离线的原话直接打架。
+        cur["remote"] = remote_c
     elif remote_c is None:
         items["commits"] = _item(
             "commits", local=local_c, remote=None, status=ST_UNKNOWN,
+            unknown_cause=UC_REMOTE,
             reason="拿不到远端提交总数，无法判断是否追平（离线已确认历史无断链）",
         )
     elif local_c >= remote_c:
@@ -753,19 +996,29 @@ def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
     compare 的 `commits[]` 不含 merge 的**两侧**全量，但对「本地 tip → 远端 HEAD」
     这条主干线足够。
 
-    返回 {missing, missing_count, truncated, ahead_by, status}；
+    返回 {missing, missing_count, truncated, capped, cap, ahead_by, status}；
     出错时 `error` 字段带上原因，调用方据此把该项记成 unknown。
+
+    两种「不全」必须分开（它们给用户的信息完全不同）：
+
+    - ``capped``：翻到**单次比对上限**（``COMPARE_MAX_PAGES × COMPARE_PER_PAGE``）
+      还没翻完 —— 真实缺口**可能更多**，报告不能说「正好 500 条」；
+    - ``MISSING_KEEP`` 展示裁剪：清单只列前 50 条，但总数是准的。
+
+    ``truncated`` 是两者的**总开关**（这份清单不完整），保留它是为了不改变
+    ``apply_diffs`` 既有的读法。
     """
     if not base_sha or not head_ref:
-        return {"missing": [], "missing_count": 0, "truncated": False, "error": "缺少比对基准"}
+        return {"missing": [], "missing_count": 0, "truncated": False,
+                "capped": False, "error": "缺少比对基准"}
     if base_sha == head_ref:
-        return {"missing": [], "missing_count": 0, "truncated": False, "ahead_by": 0,
-                "status": "identical"}
+        return {"missing": [], "missing_count": 0, "truncated": False, "capped": False,
+                "ahead_by": 0, "status": "identical"}
     collected: list = []
     total = None
     ahead = None
     state = None
-    truncated = False
+    capped = False
     for page in range(1, COMPARE_MAX_PAGES + 1):
         url = (f"{ex.API}/repos/{repo}/compare/"
                f"{urllib.parse.quote(base_sha)}...{urllib.parse.quote(head_ref)}"
@@ -773,8 +1026,14 @@ def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
         try:
             raw, _ = ex.http_get(url, token)
         except Exception as e:  # noqa: BLE001 - 单项失败不影响其它条目
-            return {"missing": collected, "missing_count": total if total is not None else len(collected),
-                    "truncated": True, "error": str(e)}
+            # 这里也置 `capped=True`，但它的语义是「没翻完」而不是「达页上限」。
+            # 当前不会被文案读到（apply_diffs 的 error 分支优先，且要求 not missing），
+            # 只为让 truncated 为真。**若将来放宽 error 分支，必须先把这两个
+            # 语义拆成不同字段**，否则报告会同时出现「比对失败」和「已达比对上限」。
+            return {"missing": collected,
+                    "missing_count": total if total is not None else len(collected),
+                    "truncated": True, "capped": True,
+                    "cap": COMPARE_PER_PAGE * COMPARE_MAX_PAGES, "error": str(e)}
         batch = [c for c in (raw.get("commits") or []) if isinstance(c, dict)]
         if total is None:
             total = raw.get("total_commits")
@@ -785,6 +1044,11 @@ def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
             break
         if total is not None and len(collected) >= total:
             break
+    else:
+        # for 循环自然耗尽 = 每一页都满、还没被 break 掉 = 达单次比对上限。
+        # 以前这里什么都不做，于是 total 缺失时 declared == len(missing)，
+        # 下面那条 `len(missing) < declared` 恒假 → 静默少报（P1-5）。
+        capped = True
     # 去重（compare 分页偶尔在边界上重复一条）
     seen: set = set()
     missing = []
@@ -793,12 +1057,13 @@ def diff_commits(repo: str, token: str, base_sha: str, head_ref: str) -> dict:
             seen.add(sha)
             missing.append(sha)
     declared = total if isinstance(total, int) else len(missing)
-    if len(missing) < declared:
-        truncated = True
+    truncated = capped or len(missing) < declared
     return {
         "missing": missing,
         "missing_count": declared,
         "truncated": truncated,
+        "capped": capped,
+        "cap": COMPARE_PER_PAGE * COMPARE_MAX_PAGES,
         "ahead_by": ahead,
         "status": state,
     }
@@ -879,14 +1144,23 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
         if cur is not None and cur["status"] == ST_COMPLETE and not commit_diff.get("missing"):
             items["commits"] = _item(
                 "commits", local=cur["local"], remote=cur.get("remote"), status=ST_UNKNOWN,
+                unknown_cause=UC_REMOTE,
                 reason=f"远端比对失败，无法确认是否落后：{commit_diff['error']}",
             )
     elif commit_diff.get("missing"):
         missing = commit_diff["missing"]
         total = commit_diff.get("missing_count") or len(missing)
         reason = f"远端比本地多 {total} 条提交"
-        if commit_diff.get("truncated"):
-            reason += "（只列出前 %d 条）" % min(len(missing), MISSING_KEEP)
+        # 两种「不全」分开说，但合并进同一个括号（两个相邻括号读起来很碎）：
+        #   capped   = 翻到单次比对上限，真实缺口**可能更多**；
+        #   展示裁剪 = 清单只列前 N 条，但总数是准的。
+        notes = []
+        if commit_diff.get("capped"):
+            notes.append(f"已达单次比对上限 {commit_diff.get('cap')} 条，实际缺口可能更多")
+        if len(missing) > MISSING_KEEP:
+            notes.append(f"清单只列出前 {MISSING_KEEP} 条")
+        if notes:
+            reason += "（" + "；".join(notes) + "）"
         items["commits"] = _item(
             "commits", local=cur["local"] if cur else facts["counts"]["commits"],
             remote=cur.get("remote") if cur else None,
@@ -900,7 +1174,13 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
     tree_diff = diffs.get("tree") or {}
     if tree_diff:
         cur_files = items.get("files")
-        if tree_diff.get("missing_paths"):
+        # 用户主动跳过的项**不许**被远端差集改判成「缺」：`--no-contents` 导出的包，
+        # 远端当然有本地没有的文件，那是选项决定的、不是洞。四态纪律②对**所有**
+        # 合并路径成立，不只是 apply_remote_totals。
+        # 反过来 `unknown → incomplete` 是**允许**的升级：unknown 只是「暂时判不了」，
+        # 一旦拿到「远端有、本地没有」的具体路径，那就是确凿证据。
+        files_skipped = cur_files is not None and cur_files["status"] == ST_SKIPPED
+        if tree_diff.get("missing_paths") and not files_skipped:
             items["files"] = _item(
                 "files", local=(cur_files or {}).get("local"),
                 remote=(cur_files or {}).get("remote"),
@@ -910,8 +1190,10 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
                 missing=tree_diff["missing_paths"],
                 hint="再导出一轮即可补齐；文件内容按 blob sha 增量，不会重下未变的文件",
             )
-        elif cur_files is not None and cur_files["status"] != ST_INCOMPLETE:
+        elif cur_files is not None and cur_files["status"] == ST_COMPLETE:
             # 本地覆盖了远端全部文件：把「远端有而本地没有 = 0」写清楚。
+            # **只对 complete 追加**：`skipped`（没存文本）与 `unknown`（判不了）
+            # 都不能说「全部覆盖」——后者是「不知道」，并列在一句里会自相矛盾。
             # **不要**用 remote_blobs 覆盖 local/remote —— 那两个数的口径是
             # 「文本条数」，remote_blobs 是「全部 blob 数」，混着看会得到
             # 「本地 28 / 远端 35」这种自相矛盾的一行。
@@ -923,7 +1205,9 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
         # -- images：远端树里的图片本地缺哪些 --
         cur_img = items.get("images")
         miss_img = tree_diff.get("missing_images") or []
-        if miss_img:
+        # 与 files 同理：`skipped` 不许被差集改判成「缺」，但 `unknown` 可以升级。
+        img_skipped = cur_img is not None and cur_img["status"] == ST_SKIPPED
+        if miss_img and not img_skipped:
             items["images"] = _item(
                 "images", local=(cur_img or {}).get("local"),
                 remote=(cur_img or {}).get("remote"),
@@ -942,7 +1226,10 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
 #   1 → 最初版本（12 个条目）
 #   2 → 新增 `pr_comments` 条目（PR 对话评论），共 13 个条目。
 #       外部工具若按 v1 解析 items 列表，见到不认识的 key 应当忽略而不是报错。
-SCHEMA_VERSION = 2
+#   3 → 旧包按证据分级判定：新增 `baseline.self_description`（哪些当时的参数
+#       能确定读出，未知为 null）与 `items[].unknown_cause`（unknown 的成因，
+#       供 brief 给「联网再查」还是「重导一次」）。纯追加字段，外部仍按 key 索引。
+SCHEMA_VERSION = 3
 # 报告统一放进包里的 log/ 子目录：包根只留 index.html / css / js / data / assets，
 # 用户拷包或做目录对照时不会被两个报告文件干扰。log/ 与 data/ 一样是「不进查看器」
 # 的旁路目录，`copy_viewer()` 与 `manifest.json` 都不会碰它。
@@ -1073,11 +1360,25 @@ def brief(report: dict) -> dict:
     if summary.get("status") == ST_UNKNOWN:
         unknown = [items[k] for k in summary.get("unknown") or [] if k in items]
         names = "、".join(i["label"] for i in unknown[:5])
+        # 第二句按**成因**给下一步动作，而不是一律说「联网」：
+        # 旧包缺的是「当时的参数」，联网再查一百次也查不出来，只能重导。
+        # 成因缺失（老报告 / 手工构造的条目）按 UC_REMOTE 处理 —— 那是历史行为。
+        causes = {i.get("unknown_cause") or UC_REMOTE for i in unknown}
+        need_remote = UC_REMOTE in causes
+        need_redo = bool(causes & {UC_LEGACY, UC_PACKAGE})
+        if need_remote and need_redo:
+            # 两种成因同时出现：合并成**一句通顺的话**，不是两句硬拼
+            # （brief 的契约是两句话，第二句里再塞句号读起来像三句）。
+            advice = "联网后再检查一次，或用新版本重导一次，即可给出结论。"
+        elif need_remote:
+            advice = "联网后再检查一次即可给出结论。"
+        else:
+            advice = "用新版本重导一次后即可给出结论。"
         return {
             "level": "info",
             "lines": [
-                f"有 {len(unknown)} 项拿不到远端数据（{names}），无法判断。",
-                "联网后再检查一次即可给出结论。",
+                f"有 {len(unknown)} 项判不了（{names}），不代表有问题。",
+                advice,
             ],
             "status": ST_UNKNOWN,
         }
@@ -1113,6 +1414,10 @@ def build_report(facts: dict, items: dict) -> dict:
             "default_branch": facts.get("default_branch"),
             "exported_at": (facts.get("meta") or {}).get("exported_at"),
             "offline_only": bool(facts.get("offline_only")),
+            # 报告存档要能自证「这次判定有多少依据」：旧包这几项是 null。
+            # 排查「为什么这项说判不了」时不用再去翻包里的 meta。
+            "self_description": (facts.get("self_description")
+                                 or _self_description(facts.get("meta") or {})),
         },
         "items": [items[k] for k in ITEM_ORDER if k in items],
         "summary": summary,
@@ -1264,7 +1569,7 @@ def render_markdown(report: dict) -> str:
     unknown = [i for i in items if i["status"] == ST_UNKNOWN]
     if unknown:
         lines += ["## 无法判断", "",
-                  "以下项目拿不到远端数据，**不代表有问题**：", ""]
+                  "以下项目现在判不了，**不代表有问题**（逐条原因见下）：", ""]
         for it in unknown:
             lines.append(f"- {it['label']}：{it.get('reason') or ''}")
         lines.append("")
