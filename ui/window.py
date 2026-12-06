@@ -632,14 +632,14 @@ class MainWindow(FluentWindowBase):
                     self._end_check()
                     self.page.open_btn.setEnabled(True)
                     self.page.status_label.setText("已中断检查 · 已写入的内容不会回滚，重跑会覆盖报告")
-                    self._notify_stopped()
+                    self._notify_check_stopped()
                 elif line == "__CHECK_FAIL__":
                     self._end_check()
                     self.page.open_btn.setEnabled(True)
                     self.page.progress.set_failed()
                     reason = summarize_failure(self._check_log or self._run_log)
                     self.page.status_label.setText(f"检查失败：{reason}")
-                    self._notify_failure(reason)
+                    self._notify_check_failure(reason)
                 elif line.startswith("__CHECK_REPORT__"):
                     self._on_check_report(line[len("__CHECK_REPORT__"):])
                 elif line == "__STOPPED__":
@@ -1074,6 +1074,29 @@ class MainWindow(FluentWindowBase):
             except Exception:
                 pass
         self._busy_bar = NoticeBar.info("正在忙", text, parent=self, duration=2000)
+
+    def _notify_check_failure(self, reason: str) -> None:
+        """检查失败提示条：**不能复用 `_notify_failure()`**。
+
+        那条的标题写死「导出失败」，用户点的是「检查全量」，弹出来却说导出失败
+        （实测旧代码就是如此），与状态栏同一时刻写的「检查失败：…」直接矛盾。
+        常驻（duration=-1）：失败需要用户立刻处理。
+        """
+        NoticeBar.error("检查失败", reason, parent=self, duration=-1,
+                        actions=[("打开输出目录", self._open_out)])
+
+    def _notify_check_stopped(self) -> None:
+        """检查中断提示条：与 `_notify_stopped()` 分开，文案不同。
+
+        检查**没有**「断点续传」这回事，也不会「复用已下载的资产」—— 那两句是导出的
+        语义，照抄过来会让用户以为重跑检查能接着上次跑。检查重跑是整轮重来、覆盖报告。
+        """
+        NoticeBar.warning(
+            "已中断检查",
+            "本次检查已停止，报告可能不完整；重跑会覆盖 log/full-check.json 与 .md",
+            parent=self, duration=6000,
+            actions=[("打开输出目录", self._open_out)],
+        )
 
     def _notify_check_done(self) -> None:
         """检查完成提示条：**与导出完成/失败/中断同一条卡片**（`NoticeBar`）。
