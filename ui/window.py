@@ -327,6 +327,12 @@ class MainWindow(FluentWindowBase):
         page.hub_check.setChecked(bool(p.get("hub", False)))
         # Token：按「显示明文」决定显示掩码还是明文
         self._set_token_field(p.get("token") or "")
+        # 换机器 / 换 Windows 用户后 DPAPI 解不开：Token 会为空，但其它字段照常。
+        # 这里提示一次，免得用户以为「组合坏了」——他不是，只是要重填 Token。
+        if p.get("token_needs_refill"):
+            self._append_log(
+                f"[warn] 组合「{p.get('name') or ''}」的 Token 无法在本机解密"
+                "（缓存来自另一台机器或另一个 Windows 账户），请重新填写")
 
     def _set_token_field(self, token: str) -> None:
         """把 Token 写进输入框；掩码显示时用 mask_token，真值仍保存在 _token_plain。"""
