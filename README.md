@@ -48,7 +48,8 @@ pip install PyQt6 PyQt6-Fluent-Widgets
 python build_exe.py
 ```
 
-- 产物：`dist/Mirror_export.exe`，**单文件约 39.8 MB**（旧 Tkinter 版为 15.4 MB，换成 Qt 后的正常增量）。
+- 产物：`dist/Mirror_export.exe`，**单文件约 39.8 MB**（旧 Tkinter 版为 15.4 MB，换成 Qt 后的正常增量；
+  后续实测 39.95 MB 属依赖小版本漂移）。
 - 脚本会先做**界面依赖自检**：缺 PyQt6 / qfluentwidgets / qframelesswindow 直接报错，
   而不是打出一个双击就闪退的 exe。
 - 体积构成：Qt 运行库（`Qt6Core/Gui/Widgets` + `opengl32sw` + 插件）约 50 MB、
@@ -58,6 +59,33 @@ python build_exe.py
   **必须保留 pywin32**：`qframelesswindow` 的无边框窗口依赖 `win32comext.shell`，排掉会启动即崩。
 - 受限环境（Python 无权在项目目录建子目录）可用环境变量把中间产物挪走：
   `MIRROR_BUILD_DIR`（work/spec）、`MIRROR_DIST_DIR`（最终 exe）。
+- 打包成功后脚本会清掉 `dist/` 里的 `gh_token_cache.json*` 并**复核**：仍有残留就返回非 0
+  （Token 是 DPAPI 密文，但文件里的仓库名与输出路径是明文，不能随产物外发）。
+- 查版本：`dist/Mirror_export.exe --version` 或 `python export.py --version`。
+
+#### 验收脚本 `accept.ps1`
+
+```powershell
+# 联网验收（默认）：需要 $env:GITHUB_TOKEN，或本机 dist\gh_token_cache.json 里能解密的 Token
+powershell -NoProfile -ExecutionPolicy Bypass -File .\accept.ps1 -Package <镜像包>
+
+# 明确只跑离线部分
+powershell ... -File .\accept.ps1 -Package <镜像包> -Offline
+
+# 只验证断言层本身（用合成坏数据反向证明它会失败）
+powershell ... -File .\accept.ps1 -SelfVerify
+```
+
+任一步不满足都以非 0 退出码结束。它断言三件事：
+
+- **退出码**：联网模式必须为 0；离线模式接受 0 或 2。
+- **报告新鲜度**：`log/full-check.json` 的 mtime 必须晚于本轮开始时刻，否则判失败
+  （防止拿上一轮的旧结论当本次验收）。
+- **报告总状态**：联网模式 `summary.status` 必须是 `complete`；离线模式只打印、不要求
+  complete（没联网就不该宣称完整，这一条收紧留给后续改造），但仍会告警。
+
+**取不到 Token 且没加 `-Offline` 时直接失败**，不再静默降级为离线检查——那会让「全部通过」
+失去证明力。
 
 #### 关于「组合」
 

@@ -3772,6 +3772,8 @@ def main():
                          "结果写到包里 log/ 下的 full-check.json / full-check.md")
     ap.add_argument("--check-offline", action="store_true",
                     help="配合 --check-full：只查包自身的空洞与历史断链，不联网")
+    # 版本号只有 VERSION 一个来源，不在别处再写一份字面量。
+    ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
 
     if args.check_full:

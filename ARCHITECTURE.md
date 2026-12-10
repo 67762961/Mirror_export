@@ -957,6 +957,10 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 ## 8. 打包与运行
 
 - 源码运行：`python app_gui.py`（界面需 `PyQt6` + `PyQt6-Fluent-Widgets`，导出核心仍只要标准库）或 `python export.py ...`；
+- **版本号查询**：`python export.py --version` 与 `Mirror_export.exe --version` 都打印
+  `export.VERSION`。GUI 侧必须在构造 `QApplication` **之前**短路 `--version`，否则从命令行
+  问版本会先弹出一个窗口、还得手动关掉；`--windowed` 打包后无控制台，`print` 无处可去时
+  退化为信息框。
 - 打包 exe：PyInstaller 打包 `app_gui.py`，并把 `viewer/`、`export.py`、`assets` 图标一并打入；运行时 `sys.frozen` 为真，资源目录为 `_MEIPASS`；
   - `build_exe.py` 会先做**界面依赖自检**（`find_spec("PyQt6" / "qfluentwidgets" / "qframelesswindow")`），
     缺包直接报错退出 —— 否则会打出一个「双击就闪退、用户完全看不出原因」的 exe。
@@ -968,8 +972,12 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
     将来改成 `importlib.import_module` 就会静默漏包；`win32crypt` 是 DPAPI 加密
     Token 用的，pywin32 只把「被 import 到的子模块」打进包，不声明就不在包里。
   - **产物目录清理**：打包成功（`exe.exists()` 为真）后调 `_purge_token_cache(DIST)`
-    删掉 `gh_token_cache.json*`。位置必须在成功分支 —— 放在 `run(args)` 后面会在
-    PyInstaller 失败时把用户本机的组合缓存白删。删不掉（文件被占用）只告警不失败。
+    删掉 `gh_token_cache.json*`（逐文件走 `remove_locked_artifact`——Windows 上文件被
+    占用时直接 `unlink` 会 `PermissionError`，而 `rename` 通常能成功）。位置必须在成功
+    分支 —— 放在 `run(args)` 后面会在 PyInstaller 失败时把用户本机的组合缓存白删。
+    清理后由 `_find_secrets(DIST)` 复核：**只要还有残留，`main()` 就 `return 1`**。
+    Token 本身是 DPAPI 密文（换机换账户解不开），但文件里 6 个内网仓库名与 out 路径
+    是明文的，所以这条按「凭据不得随产物外发」硬处理，不再只是告警。
   - Qt 侧要显式排除用不到的重依赖（`numpy` / `scipy` / `pandas` / `matplotlib` / `PIL` / `cv2` /
     `tkinter` / `PyQt6.QtQuick` / `QtQml` / `QtMultimedia` / `QtWebEngine*` / `QtPdf` / `QtDesigner`），
     **但必须保留 pywin32（`win32com`）**：`qframelesswindow` 的无边框窗口要 `win32comext.shell`，
@@ -980,10 +988,14 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
     |---|---|
     | 旧 Tkinter 版（历史产物） | 15.42 MB |
     | 不排除任何模块 | 97.80 MB |
-    | **当前配置（显式排除上列重依赖）** | **39.78 MB** |
+    | **当前配置（显式排除上列重依赖）** | **39.78 MB**（后实测 39.95 MB，属 Qt/依赖小版本漂移） |
 
     多出来的约 59 MB 全是 qfluentwidgets 毛玻璃 `AcrylicBrush` → `common/image_utils.py`
     顶层 `import numpy / PIL / scipy` 间接引入的科学计算栈。
+  - **观察项（不列为缺陷）**：`--exclude-module PyQt6.QtPdf` 只挡 Python 模块层，
+    PyInstaller 仍会把 `PyQt6/Qt6/plugins/` 整个插件目录收进来，于是
+    `imageformats/qpdf.dll` 与 `Qt6Pdf.dll` 仍在包里。体积影响很小（属正常余量）；
+    要再瘦身得用 post-build 剔除或 `--add-binary` 白名单，不在当前范围。
   - 默认用 **Mica（Win11 原生 DWM 背景材质）**，不启用 `AcrylicBrush` 毛玻璃，这样才不需要 numpy/scipy；
     缺依赖时 `acrylic_label` 自身有 `try/except ImportError` 兜底，毛玻璃自动退化为纯色。
   - 中间产物路径可用环境变量覆盖（`MIRROR_BUILD_DIR` / `MIRROR_DIST_DIR`），

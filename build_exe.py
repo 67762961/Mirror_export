@@ -155,7 +155,9 @@ def main() -> int:
         if not remove_locked_artifact(DIST / name):
             return 1
 
-    DIST.mkdir(exist_ok=True)
+    # parents=True：MIRROR_DIST_DIR 可以是多级不存在的路径（如 D:\out\a\b），
+    # 只给 exist_ok 时这里会直接 FileNotFoundError。
+    DIST.mkdir(parents=True, exist_ok=True)
 
     version = _version()
     version_file = _write_version_file(BUILD, version)
@@ -228,10 +230,24 @@ def main() -> int:
     if removed:
         print(f"已移除产物目录里的 Token 缓存：{', '.join(removed)}")
 
+    # 清理后必须复核：凭据文件不得随产物外发（含内网仓库名与 out 路径明文）。
+    # 这是发版卫生的**硬要求**，与「单个文件删不掉」的宽容处理分两件事。
+    leaked = _find_secrets(DIST)
+    if leaked:
+        print("ERROR: 产物目录仍残留本机凭据文件，已中止：", file=sys.stderr)
+        for name in leaked:
+            print(f"  {DIST / name}", file=sys.stderr)
+        print("  处理: 关闭占用该文件的程序后重跑打包；产物**不得**外发。",
+              file=sys.stderr)
+        return 1
+
     print(f"OK: {exe}")
     print(f"Size: {exe.stat().st_size / 1024 / 1024:.2f} MB")
     print(f"Version: {version}")
     return 0
+
+
+TOKEN_CACHE_NAMES = ("gh_token_cache.json", "gh_token_cache.json.bad")
 
 
 def _purge_token_cache(dist: Path) -> list:
@@ -240,22 +256,27 @@ def _purge_token_cache(dist: Path) -> list:
     README 让用户把 `dist/Mirror_export.exe` 拷到外网机器；若整个目录被压缩
     分发，同目录的 `gh_token_cache.json`（明文或密文）会一起流出去。
 
-    这是**发版卫生**问题，不是构建正确性问题：删不掉（文件被占用、权限不足）
-    时只告警不失败——exe 已经成功产出，不该因为清不掉一个旁路文件而返回非 0。
+    这**曾经**只告警不失败，现已改为「清理后由 `_find_secrets()` 复核并失败」：
+    Token 本身是 DPAPI 密文，但文件里的内网仓库名与 out 路径是明文的，
+    那部分换机器也能读。清理动作本身仍逐文件尽力（删不掉就跳过、不留异常），
+    是否放行由调用方按复核结果决定。
     """
-    targets = ("gh_token_cache.json", "gh_token_cache.json.bad")
     removed = []
-    for name in targets:
+    for name in TOKEN_CACHE_NAMES:
         p = dist / name
-        if not p.exists():
+        if not p.is_file():
             continue
-        try:
-            p.unlink()
+        # 走 remove_locked_artifact：Windows 上文件被占用时直接 unlink 会
+        # PermissionError，而 rename 通常能成功（见同文件该函数注释）。
+        if remove_locked_artifact(p):
             removed.append(name)
-        except OSError as e:
-            print(f"警告: 无法移除 {p}（{e}）——请手工删除，勿随产物分发",
-                  file=sys.stderr)
     return removed
+
+
+def _find_secrets(dist: Path) -> list:
+    """列出产物目录里仍存在的本机凭据文件（清理后复核用）。"""
+    return [name for name in TOKEN_CACHE_NAMES if (dist / name).exists()]
+
 
 
 if __name__ == "__main__":
