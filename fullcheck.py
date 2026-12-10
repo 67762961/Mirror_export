@@ -618,6 +618,20 @@ def offline_items(facts: dict) -> dict:
     elif f["text_skipped"]:
         items["files"] = _item("files", local=f["tree_blobs"], status=ST_SKIPPED,
                                reason="导出时用了 --no-contents，只保留文件树")
+    elif f["expect_text"] == 0 and f["tree_blobs"] > 0 and sd["include_contents"] is not False:
+        # 「应有 0 个文本、却有 N 个 blob」= 阈值把所有文件都筛掉了（例如
+        # `--max-file-bytes 1`）。这不是「全都有」，而是「一个都没资格被缓存」——
+        # 以前它落进下面的 `not missing_text` 分支（missing_text 也是空），
+        # 被判成 complete，报告里写「文本 0 / 应有 0」却盖了「完整」的章。
+        # 只有 include_contents 明确为假才是 skipped（那已被 text_skipped 接走）。
+        # **这条必须排在 `not missing_text` 之前**，否则永远走不到。
+        items["files"] = _item(
+            "files", local=f["contents"], remote=f["expect_text"], status=ST_UNKNOWN,
+            unknown_cause=UC_LEGACY,
+            reason=(f"文件树有 {f['tree_blobs']} 个 blob，但按当时的 --max-file-bytes "
+                    "阈值没有任何文本符合缓存条件，实际文本覆盖为 0"),
+            hint="确认 --max-file-bytes 是否设得过小；重导一次即可缓存正文",
+        )
     elif not f["missing_text"]:
         items["files"] = _item("files", local=f["contents"], remote=f["expect_text"],
                                status=ST_COMPLETE,
@@ -671,10 +685,14 @@ def offline_items(facts: dict) -> dict:
         （说不清是跳过还是没下）→ 确凿缺失。
         """
         if im["assets_skipped"]:
-            return _item(key, local=0, status=ST_SKIPPED,
+            # local 记**真实张数**而不是 0：0 会被读成「一张都没有」，
+            # 而这里的事实是「有 N 张、按 --no-assets 没下载」。
+            return _item(key, local=total, status=ST_SKIPPED,
                          reason="导出时用了 --no-assets，图片本就没下载")
         if not missing:
-            return _item(key, local=total, remote=total, status=ST_COMPLETE,
+            # remote 留空：图片没有「远端总数」这个基准（远端树里的图片数不等于
+            # 正文外链图数），拿 total 顶上等于替远端背书。只报自己知道的。
+            return _item(key, local=total, status=ST_COMPLETE,
                          reason=f"{label} {total} 张全部就位")
         if sd["no_assets"] is None and not im["assets_present"]:
             return _item(
