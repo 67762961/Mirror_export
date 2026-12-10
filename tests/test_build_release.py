@@ -11,8 +11,10 @@
 3. **产物目录清理只在成功分支执行**：`_purge_token_cache` 本身是纯函数，
    但调用位置必须在 `exe.exists()` 确认之后——放在 `run(args)` 后面会在
    PyInstaller 失败时把用户本机的组合缓存白删了。
-4. **删不掉只告警不失败**：文件被占用时 exe 已经产出，不该因为清不掉一个
-   旁路文件而返回非 0。
+4. **凭据文件不得随产物外发**：`_purge_token_cache` 逐文件尽力清理（走
+   `remove_locked_artifact`，Windows 上文件被占用时 unlink 会 `PermissionError`
+   而 rename 通常能成功），清理后由 `_find_secrets` 复核；`main()` 只要发现
+   残留就返回非 0 —— Token 虽是 DPAPI 密文，文件里的内网仓库名与 out 路径是明文。
 5. **gitignore 覆盖临时产物**：`.dsh-scratch/`、`.tmp_maincheck/`、
    `*.actual.png`、`*.log`、`.pytest_cache/` 都不该进仓库。
 

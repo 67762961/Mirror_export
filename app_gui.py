@@ -39,7 +39,39 @@ def _fatal(message: str) -> int:
     return 1
 
 
+def _show_version() -> int:
+    """`Mirror_export.exe --version`：打印版本号并退出。
+
+    打包时带 `--windowed`，没有控制台，`print` 会消失；但用户从 cmd/PowerShell
+    启动时 stdout 仍然有效，所以两条路都走：先 print（有控制台就能直接读），
+    再弹一个信息框（双击启动或重定向时也能看到）。
+    """
+    try:
+        import export as _export
+
+        text = str(_export.VERSION)
+    except Exception:
+        text = "unknown"
+
+    print(text)
+    if sys.platform == "win32" and sys.stdout is None:
+        # 真·无控制台（noconsole）时 print 无处可去，用信息框兜住。
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                None, f"Mirror_export {text}", "Mirror_export", 0x40)
+        except Exception:
+            pass
+    return 0
+
+
 def main() -> int:
+    # --version 必须在**构造 QApplication 之前**短路：否则窗口会真的弹出来，
+    # 从命令行拿版本的人得先关掉一个 GUI（实测旧版直接进事件循环）。
+    if "--version" in sys.argv or "-V" in sys.argv:
+        return _show_version()
+
     try:
         from PyQt6.QtCore import Qt
         from PyQt6.QtGui import QGuiApplication
