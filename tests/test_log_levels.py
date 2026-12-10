@@ -331,6 +331,26 @@ class CheckLineTest(unittest.TestCase):
             gc.classify_log_line("[错误] 检查中止（exit code 1），详见上方日志"),
             gc.LOG_ERROR)
 
+    def test_check_prefixed_fatal_error_is_still_error(self):
+        # 检查侧的致命错误也带 `[检查]` 前缀（AGENTS：检查日志行行首要有固定标记），
+        # 但它是错误、不是普通进度行 —— 补前缀不能把红色降成蓝色。
+        # 判级只看 `[检查]` 之后紧跟的那个行首标记，不读正文，issue #28 不会重演。
+        for line in (
+            "[检查] 错误: 输出目录里没有 data/ 缓存，不是一个导出包: D:/x",
+            "[检查] 错误: 联网检查需要 GITHUB_TOKEN（或改用 --check-offline 只查本地）",
+            "[检查] 错误: 包里没有记录仓库名（meta.repo），无法联网比对",
+            "[检查] 错误：半角冒号同样算",
+        ):
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_ERROR, line)
+
+    def test_check_prefix_with_alarming_body_stays_info(self):
+        # 反面用例：正文里出现「错误」「失败」字样、但行首标记不是错误前缀时仍是 info
+        for line in (
+            "[检查] 仓库 someone/错误试验",
+            "[检查] 结论：不完整 —— 导出失败过的条目已重试",
+        ):
+            self.assertEqual(gc.classify_log_line(line), gc.LOG_INFO, line)
+
     def test_progress_lines_from_check_mode_are_info(self):
         # 检查模式复用同一套 __PROGRESS__ 文案，note 里也可能带路径
         self.assertEqual(

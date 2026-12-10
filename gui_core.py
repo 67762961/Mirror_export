@@ -643,6 +643,13 @@ def classify_log_line(line: str) -> str:
     # 缺失 sha 等上游可控文本，一旦落到下面的关键词规则里就会被误染。
     # 放在这里而不是放到末尾，是为了让它**先于**任何未来的新规则生效。
     if _CHECK_RE.match(text):
+        # 例外：检查侧的**致命**错误也带 `[检查]` 前缀（如 `[检查] 错误: 输出目录里没有
+        # data/ 缓存`），补前缀是为了满足「检查日志行行首有固定标记」，但不能因此把
+        # 红色错误降成蓝色 info —— 判级只看 `[检查]` 之后紧跟的那个**行首**标记，
+        # 不读正文，所以不会重演 issue #28。
+        rest = text[len("[检查]"):].lstrip()
+        if rest.startswith(_ERROR_PREFIXES):
+            return LOG_ERROR
         return LOG_INFO
 
     if text.startswith(_ERROR_PREFIXES):
