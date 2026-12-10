@@ -711,6 +711,39 @@ def offline_items(facts: dict) -> dict:
     return items
 
 
+def _offline_remote_items(facts: dict) -> dict:
+    """离线时，那五项**只靠远端总数才能判定**的条目也要出现。
+
+    这五项（PR / Issue / Tag / Release / 分支）只在 `apply_remote_totals()` 里
+    生成，离线路径不调用它 —— 于是它们**整个缺席**，`summarize()` 只看得到 8 条
+    全绿的本地条目，总状态就判成 `complete`，`export.py` 随即给出退出码 0。
+    这就是 P0-2：报告一边说「没有联网，远端是否新增未知」，一边宣告检查通过。
+
+    四态纪律在这里的落法：
+      - 联网才能知道的 → `unknown` + `UC_REMOTE`，**绝不拿本地条数顶上**；
+      - `--no-branches` 是**已知的主动跳过**，判 `skipped` 而不是 `unknown` ——
+        「把知道的事说成不知道」与「把不知道说成知道」同样是谎报。
+    """
+    sd = _self_description({"limits": facts.get("limits") or {},
+                            "options": facts.get("options") or {}})
+    sd.update(facts.get("self_description") or {})
+    counts = facts.get("counts") or {}
+    items = {}
+    for key in ("prs", "issues", "tags", "releases", "branches"):
+        local = counts.get(key, 0)
+        if key == "branches" and sd["no_branches"] is True:
+            items[key] = _item(
+                key, local=local, status=ST_SKIPPED,
+                reason="导出时用了 --no-branches，分支数据本就没导")
+            continue
+        items[key] = _item(
+            key, local=local, remote=None, status=ST_UNKNOWN,
+            unknown_cause=UC_REMOTE,
+            reason="本次没有联网，无法判断远端是否新增",
+            hint="联网后再检查一次即可确认")
+    return items
+
+
 # ---------------------------------------------------------------- 远端总数
 
 # 一条 GraphQL 查询拿全 6 项总数：GraphQL 只花 1 个配额点，REST 每个端点各 1 次。
@@ -1384,14 +1417,19 @@ def brief(report: dict) -> dict:
         }
 
     if offline:
-        # 离线没跟远端比过：不能夸「已包含全部内容」
+        # 离线没跟远端比过：**不能**判 complete（那等于替远端背书）。
+        # 正常路径下离线报告已经因为五项 `UC_REMOTE` 的 unknown 提前命中上面的
+        # unknown 分支，走不到这里；这条兜底服务于手工构造的报告（只含本地条目），
+        # 它以前硬写 `ST_COMPLETE`，自己就是一个谎报源。
+        unknown_n = len(summary.get("unknown") or [])
+        first = ("本地未发现空洞，但本次没有联网，远端是否新增内容未知。"
+                 if not unknown_n else
+                 f"本地未发现空洞，但本次没有联网：{len(items)} 项里有 {unknown_n} 项"
+                 "远端总数没取到，判不了。")
         return {
             "level": "info",
-            "lines": [
-                "本地未发现空洞，但本次没有联网，远端是否新增内容未知。",
-                "联网后再检查一次即可确认。",
-            ],
-            "status": ST_COMPLETE,
+            "lines": [first, "联网后再检查一次即可确认。"],
+            "status": ST_UNKNOWN,
         }
 
     return {
@@ -1516,6 +1554,10 @@ def render_markdown(report: dict) -> str:
     if offline and summary.get("status") == ST_COMPLETE:
         # 离线模式没跟远端比过：不许写成「完整」
         verdict = "本地未发现空洞（未联网）"
+    elif offline and summary.get("status") == ST_UNKNOWN:
+        # 离线时「无法判断」是**常态**（远端总数一个都没取到），把成因写进结论，
+        # 否则读者会以为包里真有问题。
+        verdict = "未联网，判不了（本地未发现空洞）"
     lines.append(f"**结论：{verdict}**")
     # 两句话总结放在最上面：存到 log/ 里的报告也要能一眼看懂
     if brief_data.get("lines"):
@@ -1639,6 +1681,11 @@ def run(args) -> dict:
 
     ex.stage_begin("离线判定")
     items = offline_items(facts)
+    if offline_only:
+        # 五项「只靠远端总数才能判定」的条目在离线时也要出现（P0-2）：
+        # 缺席会让 summarize() 只看得到 8 条全绿的本地条目、总状态判成 complete。
+        # 联网路径不在这里补 —— apply_remote_totals() 会按真实总数重建它们。
+        items.update(_offline_remote_items(facts))
     ex.progress("离线判定", 1, 1, f"{len(items)} 项已判定")
 
     if offline_only:
