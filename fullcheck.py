@@ -1233,26 +1233,44 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
         # 一旦拿到「远端有、本地没有」的具体路径，那就是确凿证据。
         files_skipped = cur_files is not None and cur_files["status"] == ST_SKIPPED
         if tree_diff.get("missing_paths") and not files_skipped:
+            # 数字口径要写清：上面 local/remote 是**文本条数**，这里的
+            # remote_blobs 是**全部 blob 数**。以前把后者写成「远端树共 N 个文件」
+            # 却不说明它与上一列不是一回事，读者会拿它去比「本地 28」。
+            trunc = "（该树已被 GitHub 截断，实际可能更多）" if tree_diff.get("remote_truncated") else ""
             items["files"] = _item(
                 "files", local=(cur_files or {}).get("local"),
                 remote=(cur_files or {}).get("remote"),
                 status=ST_INCOMPLETE,
-                reason=f"远端有 {len(tree_diff['missing_paths'])} 个文件本地没有"
-                       f"（远端树共 {tree_diff['remote_blobs']} 个文件）",
+                reason=f"远端树里 {len(tree_diff['missing_paths'])} 个 blob 本地没有"
+                       f"（该树共 {tree_diff['remote_blobs']} 个 blob，与左侧文本条数不是同一口径）"
+                       f"{trunc}",
                 missing=tree_diff["missing_paths"],
                 hint="再导出一轮即可补齐；文件内容按 blob sha 增量，不会重下未变的文件",
             )
         elif cur_files is not None and cur_files["status"] == ST_COMPLETE:
-            # 本地覆盖了远端全部文件：把「远端有而本地没有 = 0」写清楚。
-            # **只对 complete 追加**：`skipped`（没存文本）与 `unknown`（判不了）
-            # 都不能说「全部覆盖」——后者是「不知道」，并列在一句里会自相矛盾。
-            # **不要**用 remote_blobs 覆盖 local/remote —— 那两个数的口径是
-            # 「文本条数」，remote_blobs 是「全部 blob 数」，混着看会得到
-            # 「本地 28 / 远端 35」这种自相矛盾的一行。
-            cur_files["reason"] = (cur_files.get("reason") or "") + \
-                f"；远端树 {tree_diff.get('remote_blobs')} 个 blob 全部覆盖"
-            if tree_diff.get("extra_paths"):
-                cur_files["reason"] += f"（本地另有 {len(tree_diff['extra_paths'])} 个上游已删除的文件）"
+            # 远端树被 GitHub 截断了：拿到的只是**部分**远端树，本地「覆盖了它」
+            # 证明不了什么。以前这里照旧追加「全部覆盖」并保持 complete ——
+            # 把「只看到一部分」说成「全都在这儿」，正是四态纪律①禁止的事。
+            if tree_diff.get("remote_truncated"):
+                items["files"] = _item(
+                    "files", local=cur_files.get("local"), remote=cur_files.get("remote"),
+                    status=ST_UNKNOWN, unknown_cause=UC_REMOTE,
+                    reason=("远端文件树被 GitHub 截断，只比对了其中一部分，"
+                            "无法确认是否还有本地没导的文件"),
+                    hint="换用 git 数据接口重试，或直接重导一轮后再检查",
+                )
+                cur_files = items["files"]
+            else:
+                # 本地覆盖了远端全部文件：把「远端有而本地没有 = 0」写清楚。
+                # **只对 complete 追加**：`skipped`（没存文本）与 `unknown`（判不了）
+                # 都不能说「全部覆盖」——后者是「不知道」，并列在一句里会自相矛盾。
+                # **不要**用 remote_blobs 覆盖 local/remote —— 那两个数的口径是
+                # 「文本条数」，remote_blobs 是「全部 blob 数」，混着看会得到
+                # 「本地 28 / 远端 35」这种自相矛盾的一行。
+                cur_files["reason"] = (cur_files.get("reason") or "") + \
+                    f"；远端树 {tree_diff.get('remote_blobs')} 个 blob 全部覆盖"
+                if tree_diff.get("extra_paths"):
+                    cur_files["reason"] += f"（本地另有 {len(tree_diff['extra_paths'])} 个上游已删除的文件）"
 
         # -- images：远端树里的图片本地缺哪些 --
         cur_img = items.get("images")
@@ -1268,6 +1286,14 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
                        f"（远端树共 {tree_diff['remote_blobs']} 个 blob）",
                 missing=miss_img,
                 hint="再导出一轮即可；图片按 blob sha 增量，未变的不重下",
+            )
+        elif (tree_diff.get("remote_truncated")
+              and cur_img is not None and cur_img["status"] == ST_COMPLETE):
+            # 与 files 同一条理由：远端树被截断时，「没发现缺图」不等于「图都在」
+            items["images"] = _item(
+                "images", local=cur_img.get("local"), remote=cur_img.get("remote"),
+                status=ST_UNKNOWN, unknown_cause=UC_REMOTE,
+                reason="远端文件树被 GitHub 截断，图片只比对了其中一部分，无法确认是否齐全",
             )
     return items
 
