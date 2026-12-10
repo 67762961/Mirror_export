@@ -195,12 +195,21 @@ def check_history_gaps(data: dict) -> tuple:
     （导出窗口跳过、或某轮只拉了部分）。stub 节点只是「知道有这么个提交」的
     占位，同样算没抓到。
 
-    返回 (可达的真实提交条数, 断链 sha 列表, 是否已到达根提交)。
+    返回 `(可达的真实提交条数, 断链 sha 列表, 是否已到达根提交, 坏包 tip)`。
+
+    第四项是 P1-6 的修正：以前 tip 不存在与 tip 不在索引都返回 `(0, [], False)`，
+    两者**不可区分**，调用方只能一律判 `unknown`。但它们的成因完全不同 ——
+    「包里没记主干 tip」是旧包缺基准（联网也查不出来），而「记了 tip、包里却没有
+    这条提交的记录」是**包自身坏了**（`commits.js` 与 `graph.js` 对不上），
+    属于确凿的 `incomplete`。坏包 tip 用空串表示「不是这种情形」。
     """
     idx = commit_index(data)
     tip = local_main_tip(data)
-    if not tip or tip not in idx:
-        return 0, [], False
+    if not tip:
+        return 0, [], False, ""
+    if tip not in idx:
+        # 有 tip 但本地没有它的记录 —— 包坏了，不是「不知道」
+        return 0, [], False, tip
     seen: set = set()
     gaps: list = []
     reached_root = False
@@ -220,7 +229,7 @@ def check_history_gaps(data: dict) -> tuple:
         if not parents:
             reached_root = True
         stack.extend(parents)
-    return len(seen) - len(gaps), gaps, reached_root
+    return len(seen) - len(gaps), gaps, reached_root, ""
 
 
 def check_files(data: dict) -> dict:
@@ -688,8 +697,18 @@ def offline_items(facts: dict) -> dict:
     )
 
     # -- 历史断链：纯离线，永远不会因远端前进而变红 --
-    reached, gaps, at_root = facts["history"]
-    if not facts["local_tip"]:
+    reached, gaps, at_root, broken_tip = facts["history"]
+    if broken_tip:
+        # 记了 tip、包里却没有它的记录 —— 包自身坏了，是确凿的不完整。
+        # 不给 fix_param：重导也未必修得好，先让人知道包坏了更重要。
+        items["commits"] = _item(
+            "commits", local=reached, status=ST_INCOMPLETE,
+            reason=(f"包里记录了主干 tip {broken_tip[:8]}，但本地没有这条提交的记录，"
+                    "包不完整"),
+            missing=[broken_tip],
+            hint="重新导出一次；若反复出现，检查 commits.js 与 graph.js 是否被单独改过",
+        )
+    elif not facts["local_tip"]:
         items["commits"] = _item("commits", local=facts["counts"]["commits"], status=ST_UNKNOWN,
                                  reason="包里没有可定位的主干 tip，无法判断历史是否完整",
                                  unknown_cause=UC_PACKAGE)

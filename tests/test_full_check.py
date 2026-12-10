@@ -232,7 +232,7 @@ class HistoryGapTest(unittest.TestCase):
                               commits=_linear_commits(4, tip_sha=_sha(1)),
                               graph=_graph(tip=_sha(1)))
             data = fc.load_package(root)
-            reached, gaps, at_root = fc.check_history_gaps(data)
+            reached, gaps, at_root, broken = fc.check_history_gaps(data)
             self.assertEqual(gaps, [])
             self.assertEqual(reached, 4)
             self.assertTrue(at_root)
@@ -245,7 +245,7 @@ class HistoryGapTest(unittest.TestCase):
             root = _write_pkg(Path(td), meta=_meta(), commits=commits,
                               graph=_graph(tip=_sha(1)))
             data = fc.load_package(root)
-            reached, gaps, at_root = fc.check_history_gaps(data)
+            reached, gaps, at_root, broken = fc.check_history_gaps(data)
             self.assertEqual(gaps, [_sha(4)])
             self.assertEqual(reached, 3)
             self.assertFalse(at_root)
@@ -262,7 +262,7 @@ class HistoryGapTest(unittest.TestCase):
             root = _write_pkg(Path(td), meta=_meta(), commits=commits,
                               graph=_graph(tip=_sha(1), nodes=[stub]))
             data = fc.load_package(root)
-            reached, gaps, at_root = fc.check_history_gaps(data)
+            reached, gaps, at_root, broken = fc.check_history_gaps(data)
             self.assertIn(_sha(3), gaps)
             self.assertEqual(reached, 1)
             self.assertFalse(at_root)
