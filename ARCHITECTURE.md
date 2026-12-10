@@ -543,6 +543,10 @@ GraphQL 失败时该项记 `unknown`，**绝不拿本地条数顶上**。`/pulls
 
 条目固定 13 项：`commits` `prs` `issues` `tags` `releases` `branches`
 `pr_details` `pr_comments` `issue_comments` `commit_diffs` `files` `images` `body_images`。
+**离线也产满 13 项**：其中 `prs` / `issues` / `tags` / `releases` / `branches` 五项
+只靠本地事实落不下来，一律 `unknown` + `unknown_cause=remote`（`--no-branches` 已知时为
+`skipped`），总状态随之 `unknown`、`--check-full` 退出码 2。少产这五项会让 `summarize()`
+只看得到 8 条本地全绿，从而盖出「检查通过」的假章。
 `missing` 最多留 50 条（`MISSING_KEEP`），再多就该直接「重导一轮」而不是列清单。
 
 `items[].unknown_cause` 只在 `status == unknown` 时出现，取值 `remote`（远端取不到）/
