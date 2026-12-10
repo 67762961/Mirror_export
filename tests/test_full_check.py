@@ -1559,6 +1559,157 @@ class RunOfflineTest(unittest.TestCase):
         self.assertEqual(ex._STAGE_ORDER, [n for n, _ in ex.STAGES])
 
 
+class OfflineFourStateTest(unittest.TestCase):
+    """C7：离线 / 坏包 / 截断 / 排空四类回归（PR-2 补的钉子）。
+
+    这一组不追求覆盖全部判据（前面各 C 段已经铺开），只把**曾经判错**的
+    几处形态各钉一条：少一条就会在下次重构时静默退回「离线说完整」。
+    """
+
+    def _facts(self, **datasets):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = _write_pkg(Path(td.name), **datasets)
+        return fc.collect_local_facts(root)
+
+    def _report(self, items):
+        facts = {"repo": "o/r", "local_tip": _sha(1), "remote_head": None,
+                 "default_branch": "main", "meta": {}, "offline_only": True}
+        return fc.build_report(facts, items)
+
+    def test_offline_produces_all_thirteen_items(self):
+        """P0-2 钉子：离线也必须凑齐 13 项，缺的五项一律 unknown(remote)。
+
+        以前离线只产 8 项本地条目，`summarize()` 看不到那 5 项，于是 8 条全绿
+        就等于「检查通过」——报告一边说没联网、一边给退出码 0。
+        """
+        facts = self._facts(
+            meta=_meta(limits={"file_bytes": 400000},
+                       options={"include_contents": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+        )
+        items = fc.offline_items(facts)
+        items.update(fc._offline_remote_items(facts))
+
+        self.assertEqual(len(items), len(fc.ITEM_ORDER))
+        self.assertEqual(sorted(items), sorted(fc.ITEM_ORDER))
+        for key in ("prs", "issues", "tags", "releases", "branches"):
+            self.assertEqual(items[key]["status"], fc.ST_UNKNOWN, key)
+            self.assertEqual(items[key]["unknown_cause"], fc.UC_REMOTE, key)
+            # 远端总数不许拿本地条数顶上
+            self.assertIsNone(items[key]["remote"], key)
+
+    def test_offline_branches_skipped_keeps_known_state(self):
+        """`--no-branches` 是**已知**的主动跳过：判 skipped，不是 unknown。
+
+        「把知道的事说成不知道」与「把不知道说成知道」同样是谎报。
+        """
+        facts = self._facts(
+            meta=_meta(options={"no_branches": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+        )
+        items = fc.offline_items(facts)
+        items.update(fc._offline_remote_items(facts))
+        self.assertEqual(items["branches"]["status"], fc.ST_SKIPPED)
+        self.assertNotEqual(items["branches"]["status"], fc.ST_UNKNOWN)
+        # 其余四项仍然是 unknown，不能被这一项带着一起改判
+        for key in ("prs", "issues", "tags", "releases"):
+            self.assertEqual(items[key]["status"], fc.ST_UNKNOWN, key)
+
+    def test_offline_never_reports_complete(self):
+        """离线总状态必须是 unknown，`brief` 也不能说「通过」。"""
+        facts = self._facts(
+            meta=_meta(limits={"file_bytes": 400000},
+                       options={"include_contents": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+        )
+        items = fc.offline_items(facts)
+        items.update(fc._offline_remote_items(facts))
+
+        self.assertEqual(fc.summarize(items)["status"], fc.ST_UNKNOWN)
+        report = self._report(items)
+        self.assertEqual(report["summary"]["status"], fc.ST_UNKNOWN)
+        self.assertEqual(report["brief"]["level"], "info")
+        joined = "".join(report["brief"]["lines"])
+        self.assertNotIn("已包含全部内容", joined)
+        self.assertNotIn("通过", joined)
+        # 必须说清「判不了」而不是「漏了」，并给出联网这一步
+        self.assertIn("判不了", joined)
+        self.assertIn("联网", joined)
+
+    def test_broken_commits_index_is_incomplete(self):
+        """graph 记了 tip、commits 索引里却没有它 → 确凿缺失，不是「判不了」。"""
+        facts = self._facts(
+            meta=_meta(limits={"file_bytes": 400000},
+                       options={"include_contents": True}),
+            commits=_linear_commits(2, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(9)),
+        )
+        item = fc.offline_items(facts)["commits"]
+        self.assertEqual(item["status"], fc.ST_INCOMPLETE)
+        self.assertIn("本地没有这条提交的记录", item["reason"])
+        # 这是「确凿」而不是「缺开关」：不许带 unknown_cause 混淆归因
+        self.assertNotEqual(item.get("unknown_cause"), fc.UC_LEGACY)
+
+    def test_truncated_remote_tree_is_unknown(self):
+        """远端树被 GitHub 截断时只比对了子集：不许说「全部覆盖」。"""
+        facts = self._facts(
+            meta=_meta(limits={"file_bytes": 400000},
+                       options={"include_contents": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": [{"path": "a.py", "type": "blob", "sha": "s", "size": 10}],
+                   "contents": {"a.py": "x"}, "truncated": False},
+        )
+        items = fc.offline_items(facts)
+        self.assertEqual(items["files"]["status"], fc.ST_COMPLETE)
+
+        diffs = {"tree": {"missing_paths": [], "missing_images": [],
+                          "remote_blobs": 1, "extra_paths": [],
+                          "remote_truncated": True}}
+        fc.apply_diffs(items, facts, diffs)
+        self.assertEqual(items["files"]["status"], fc.ST_UNKNOWN)
+        self.assertIn("截断", items["files"]["reason"])
+        self.assertNotIn("全部覆盖", items["files"]["reason"])
+
+    def test_file_bytes_zero_expect_is_unknown(self):
+        """`--max-file-bytes 1` 把所有文件筛掉了：不是「全都有」，是「判不了」。
+
+        以前 `expect_text == 0 && missing_text == []` 会落进 complete 分支，
+        报告写「文本 0 / 应有 0，树 N 项」却盖了完整的章。
+        """
+        facts = self._facts(
+            meta=_meta(limits={"file_bytes": 1},
+                       options={"include_contents": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": [{"path": "a.py", "type": "blob", "sha": "s", "size": 100}],
+                   "contents": {}, "truncated": False},
+        )
+        item = fc.offline_items(facts)["files"]
+        self.assertEqual(item["status"], fc.ST_UNKNOWN)
+        self.assertEqual(item["unknown_cause"], fc.UC_LEGACY)
+        self.assertIn("--max-file-bytes", item["reason"])
+
+    def test_image_item_skipped_keeps_local(self):
+        """`--no-assets`：local 记**真实张数**，不是 0，也不替远端背书。"""
+        facts = self._facts(
+            meta=_meta(options={"no_assets": True}),
+            commits=_linear_commits(1, tip_sha=_sha(1)),
+            graph=_graph(tip=_sha(1)),
+            files={"tree": [{"path": "img/a.png", "type": "blob", "sha": "s1", "size": 1},
+                            {"path": "img/b.png", "type": "blob", "sha": "s2", "size": 1}],
+                   "contents": {}, "truncated": False},
+        )
+        item = fc.offline_items(facts)["images"]
+        self.assertEqual(item["status"], fc.ST_SKIPPED)
+        self.assertEqual(item["local"], 2)
+        self.assertIsNone(item["remote"])
+
+
 class CliExitCodeTest(unittest.TestCase):
     """C10：--check-full 的退出码（0=完整 / 2=不完整），便于脚本判断。"""
 
