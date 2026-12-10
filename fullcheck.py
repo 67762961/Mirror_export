@@ -1349,7 +1349,9 @@ _BRIEF_LOG_TAG = {
     "info": "检查·未知",
 }
 
-# 报告里被点名的两类条目：只有这两种需要用户动手
+# 需要用户动手的条目：只有「不完整」这一类（unknown 是判不了，不是要他改什么）。
+# render_text() 用它给这些行换 `[检查·注意]` 前缀 → gui_core 判成 warn 上黄色，
+# 让十几行里真正要处理的那几条一眼可辨。
 _ACTIONABLE = (ST_INCOMPLETE,)
 
 
@@ -1554,7 +1556,7 @@ def render_text(report: dict) -> list:
             nums = f"本地 {left} {unit}"
         status = _STATUS_TEXT.get(it["status"], it["status"])
         reason = it.get("reason") or ""
-        prefix = "[检查]" if it["status"] not in _ACTIONABLE else "[检查]"
+        prefix = "[检查·注意]" if it["status"] in _ACTIONABLE else "[检查]"
         lines.append(f"{prefix} {label}  {status}  {nums}  {reason}".rstrip())
         for hint in [it.get("hint")] if it.get("hint") else []:
             lines.append(f"[检查]    ↳ {hint}")
@@ -1698,10 +1700,14 @@ def write_report(out: Path, report: dict) -> tuple:
     """
     out = Path(out)
     log_dir = out / REPORT_DIR
-    log_dir.mkdir(parents=True, exist_ok=True)
     jp = log_dir / REPORT_JSON
     mp = log_dir / REPORT_MD
+    # 路径必须在序列化**之前**进报告：以前 run() 在 write_report() 之后才写这个键，
+    # 于是落盘的 json 里永远没有它 —— 打开存档的人无从知道 md 在哪。
+    report["report_paths"] = {"json": str(jp), "md": str(mp)}
     with ex.cancel_blocked("写出检查报告"):
+        # 建目录也放进静默区：它同样会改磁盘，中断时不该留下半成品目录。
+        log_dir.mkdir(parents=True, exist_ok=True)
         jp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         mp.write_text(render_markdown(report), encoding="utf-8")
     return jp, mp
@@ -1720,7 +1726,7 @@ def run(args) -> dict:
 
     out = Path(getattr(args, "out", "") or "")
     if not out.exists() or not (out / "data").is_dir():
-        ex.log(f"错误: 输出目录里没有 data/ 缓存，不是一个导出包: {out}")
+        ex.log(f"[检查] 错误: 输出目录里没有 data/ 缓存，不是一个导出包: {out}")
         raise SystemExit(1)
 
     offline_only = bool(getattr(args, "check_offline", False))
@@ -1730,7 +1736,7 @@ def run(args) -> dict:
                  or ex.os.environ.get("GITHUB_TOKEN")
                  or ex.os.environ.get("GH_TOKEN") or "")
         if not token:
-            ex.log("错误: 联网检查需要 GITHUB_TOKEN（或改用 --check-offline 只查本地）")
+            ex.log("[检查] 错误: 联网检查需要 GITHUB_TOKEN（或改用 --check-offline 只查本地）")
             raise SystemExit(1)
 
     ex.stage_begin("读取本地包")
@@ -1756,7 +1762,7 @@ def run(args) -> dict:
     else:
         repo = facts.get("repo") or getattr(args, "repo", "") or ""
         if not repo:
-            ex.log("错误: 包里没有记录仓库名（meta.repo），无法联网比对")
+            ex.log("[检查] 错误: 包里没有记录仓库名（meta.repo），无法联网比对")
             raise SystemExit(1)
 
         ex.stage_begin("远端总数")
@@ -1785,13 +1791,12 @@ def run(args) -> dict:
 
     report = build_report(facts, items)
     ex.stage_begin("写出报告")
-    jp, mp = write_report(out, report)
+    jp, mp = write_report(out, report)   # 内部会把 report_paths 写进 report
     for line in render_text(report):
         ex.log(line)
     ex.log(f"[检查] 报告：{jp}")
     ex.log(f"[检查] 报告：{mp}")
     ex.progress("写出报告", 1, 1, mp.name)
-    report["report_paths"] = {"json": str(jp), "md": str(mp)}
     return report
 
 
