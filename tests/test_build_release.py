@@ -34,6 +34,8 @@ import build_exe  # noqa: E402
 import export  # noqa: E402
 
 EXPORT_PY = ROOT / "export.py"
+APP_GUI = ROOT / "app_gui.py"
+BUILD_EXE = ROOT / "build_exe.py"
 GITIGNORE = ROOT / ".gitignore"
 
 
@@ -133,6 +135,102 @@ class PurgeTokenCacheTest(unittest.TestCase):
             d = Path(td)
             (d / "gh_token_cache.json").mkdir()
             self.assertEqual(build_exe._purge_token_cache(d), [])
+
+
+class FindSecretsTest(unittest.TestCase):
+    """清理后的复核：凭据文件不得随产物外发。"""
+
+    def test_finds_both_cache_names(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "gh_token_cache.json").write_text("x", encoding="utf-8")
+            (d / "gh_token_cache.json.bad").write_text("y", encoding="utf-8")
+            self.assertEqual(sorted(build_exe._find_secrets(d)),
+                             ["gh_token_cache.json", "gh_token_cache.json.bad"])
+
+    def test_empty_after_purge(self):
+        """清理过之后复核必须为空 —— 这是 main() 放行的依据。"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "gh_token_cache.json").write_text("x", encoding="utf-8")
+            build_exe._purge_token_cache(d)
+            self.assertEqual(build_exe._find_secrets(d), [])
+
+    def test_reports_leftover_directory(self):
+        """删不掉的同名目录也要被如实报出，不能因为「不是文件」就当没事。"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "gh_token_cache.json").mkdir()
+            self.assertEqual(build_exe._find_secrets(d), ["gh_token_cache.json"])
+
+    def test_absent_is_clean(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(build_exe._find_secrets(Path(td)), [])
+
+
+class DistMkdirTest(unittest.TestCase):
+    """多级不存在的产物目录必须能建出来（MIRROR_DIST_DIR 可指向多级路径）。"""
+
+    def test_mkdir_parents(self):
+        with tempfile.TemporaryDirectory() as td:
+            deep = Path(td) / "a" / "b" / "c"
+            # 与 build_exe.main() 里那句同形；缺 parents=True 会 FileNotFoundError
+            deep.mkdir(parents=True, exist_ok=True)
+            self.assertTrue(deep.is_dir())
+
+    def test_source_uses_parents_true(self):
+        """钉住 `main()` 里那句 `DIST.mkdir(parents=True, exist_ok=True)`。
+
+        只测 `Path.mkdir` 自身的行为没有意义（它本来就支持 parents），
+        必须断言**源码里真的传了 parents**，否则这条用例在修复前也是绿的。
+        """
+        text = BUILD_EXE.read_text(encoding="utf-8")
+        self.assertRegex(
+            text, r"DIST\.mkdir\(parents=True,\s*exist_ok=True\)",
+            "build_exe.py 的 DIST.mkdir 必须带 parents=True")
+
+
+class HiddenImportTest(unittest.TestCase):
+    """`--hidden-import` 清单的文本断言。
+
+    为什么不再真打包来验：`fullcheck` 与 7 个 `ui.*` 靠静态 import 被发现，
+    而它们的 import 都被 `try/except` 包成「可缺省」——将来改成
+    `importlib.import_module` 就会**静默漏包**（不报错，只在用户点
+    「检查全量」时丢功能）。纯文本断言不依赖 PyInstaller，能拦住 90% 的漏写。
+    """
+
+    REQUIRED = (
+        "export", "gui_core", "fullcheck",
+        "ui", "ui.window", "ui.panels", "ui.widgets",
+        "ui.theme", "ui.theme_manager", "ui.icons",
+        "win32crypt",
+    )
+
+    def _hidden_imports(self) -> set:
+        text = BUILD_EXE.read_text(encoding="utf-8")
+        # 匹配形如 `"--hidden-import", "ui.window",` 的成对字面量
+        return set(re.findall(r'"--hidden-import"\s*,\s*"([^"]+)"', text))
+
+    def test_all_required_hidden_imports_present(self):
+        got = self._hidden_imports()
+        missing = [m for m in self.REQUIRED if m not in got]
+        self.assertEqual(missing, [], f"build_exe.py 漏了 --hidden-import：{missing}")
+
+    def test_win32crypt_still_declared(self):
+        """DPAPI 加密 Token 依赖 win32crypt；pywin32 只打进被 import 的子模块。"""
+        self.assertIn("win32crypt", self._hidden_imports())
+
+    def test_viewer_packed_as_data(self):
+        """viewer/ 必须整目录进包，否则内网打开查看器直接报错。"""
+        text = BUILD_EXE.read_text(encoding="utf-8")
+        self.assertRegex(text, r'"--add-data"\s*,\s*f"\{ROOT / \'viewer\'')
+        self.assertTrue((ROOT / "viewer" / "index.html").is_file())
+
+    def test_version_flag_declared_in_both_entries(self):
+        """--version 两个入口都要有：CLI 用 argparse，GUI 在 QApplication 之前短路。"""
+        self.assertIn('"--version"', EXPORT_PY.read_text(encoding="utf-8"))
+        self.assertIn('"--version"', APP_GUI.read_text(encoding="utf-8"))
+
 
 
 class GitignoreTest(unittest.TestCase):
