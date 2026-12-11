@@ -195,12 +195,21 @@ def check_history_gaps(data: dict) -> tuple:
     （导出窗口跳过、或某轮只拉了部分）。stub 节点只是「知道有这么个提交」的
     占位，同样算没抓到。
 
-    返回 (可达的真实提交条数, 断链 sha 列表, 是否已到达根提交)。
+    返回 `(可达的真实提交条数, 断链 sha 列表, 是否已到达根提交, 坏包 tip)`。
+
+    第四项是 P1-6 的修正：以前 tip 不存在与 tip 不在索引都返回 `(0, [], False)`，
+    两者**不可区分**，调用方只能一律判 `unknown`。但它们的成因完全不同 ——
+    「包里没记主干 tip」是旧包缺基准（联网也查不出来），而「记了 tip、包里却没有
+    这条提交的记录」是**包自身坏了**（`commits.js` 与 `graph.js` 对不上），
+    属于确凿的 `incomplete`。坏包 tip 用空串表示「不是这种情形」。
     """
     idx = commit_index(data)
     tip = local_main_tip(data)
-    if not tip or tip not in idx:
-        return 0, [], False
+    if not tip:
+        return 0, [], False, ""
+    if tip not in idx:
+        # 有 tip 但本地没有它的记录 —— 包坏了，不是「不知道」
+        return 0, [], False, tip
     seen: set = set()
     gaps: list = []
     reached_root = False
@@ -220,7 +229,7 @@ def check_history_gaps(data: dict) -> tuple:
         if not parents:
             reached_root = True
         stack.extend(parents)
-    return len(seen) - len(gaps), gaps, reached_root
+    return len(seen) - len(gaps), gaps, reached_root, ""
 
 
 def check_files(data: dict) -> dict:
@@ -609,6 +618,20 @@ def offline_items(facts: dict) -> dict:
     elif f["text_skipped"]:
         items["files"] = _item("files", local=f["tree_blobs"], status=ST_SKIPPED,
                                reason="导出时用了 --no-contents，只保留文件树")
+    elif f["expect_text"] == 0 and f["tree_blobs"] > 0 and sd["include_contents"] is not False:
+        # 「应有 0 个文本、却有 N 个 blob」= 阈值把所有文件都筛掉了（例如
+        # `--max-file-bytes 1`）。这不是「全都有」，而是「一个都没资格被缓存」——
+        # 以前它落进下面的 `not missing_text` 分支（missing_text 也是空），
+        # 被判成 complete，报告里写「文本 0 / 应有 0」却盖了「完整」的章。
+        # 只有 include_contents 明确为假才是 skipped（那已被 text_skipped 接走）。
+        # **这条必须排在 `not missing_text` 之前**，否则永远走不到。
+        items["files"] = _item(
+            "files", local=f["contents"], remote=f["expect_text"], status=ST_UNKNOWN,
+            unknown_cause=UC_LEGACY,
+            reason=(f"文件树有 {f['tree_blobs']} 个 blob，但按当时的 --max-file-bytes "
+                    "阈值没有任何文本符合缓存条件，实际文本覆盖为 0"),
+            hint="确认 --max-file-bytes 是否设得过小；重导一次即可缓存正文",
+        )
     elif not f["missing_text"]:
         items["files"] = _item("files", local=f["contents"], remote=f["expect_text"],
                                status=ST_COMPLETE,
@@ -662,10 +685,14 @@ def offline_items(facts: dict) -> dict:
         （说不清是跳过还是没下）→ 确凿缺失。
         """
         if im["assets_skipped"]:
-            return _item(key, local=0, status=ST_SKIPPED,
+            # local 记**真实张数**而不是 0：0 会被读成「一张都没有」，
+            # 而这里的事实是「有 N 张、按 --no-assets 没下载」。
+            return _item(key, local=total, status=ST_SKIPPED,
                          reason="导出时用了 --no-assets，图片本就没下载")
         if not missing:
-            return _item(key, local=total, remote=total, status=ST_COMPLETE,
+            # remote 留空：图片没有「远端总数」这个基准（远端树里的图片数不等于
+            # 正文外链图数），拿 total 顶上等于替远端背书。只报自己知道的。
+            return _item(key, local=total, status=ST_COMPLETE,
                          reason=f"{label} {total} 张全部就位")
         if sd["no_assets"] is None and not im["assets_present"]:
             return _item(
@@ -688,8 +715,18 @@ def offline_items(facts: dict) -> dict:
     )
 
     # -- 历史断链：纯离线，永远不会因远端前进而变红 --
-    reached, gaps, at_root = facts["history"]
-    if not facts["local_tip"]:
+    reached, gaps, at_root, broken_tip = facts["history"]
+    if broken_tip:
+        # 记了 tip、包里却没有它的记录 —— 包自身坏了，是确凿的不完整。
+        # 不给 fix_param：重导也未必修得好，先让人知道包坏了更重要。
+        items["commits"] = _item(
+            "commits", local=reached, status=ST_INCOMPLETE,
+            reason=(f"包里记录了主干 tip {broken_tip[:8]}，但本地没有这条提交的记录，"
+                    "包不完整"),
+            missing=[broken_tip],
+            hint="重新导出一次；若反复出现，检查 commits.js 与 graph.js 是否被单独改过",
+        )
+    elif not facts["local_tip"]:
         items["commits"] = _item("commits", local=facts["counts"]["commits"], status=ST_UNKNOWN,
                                  reason="包里没有可定位的主干 tip，无法判断历史是否完整",
                                  unknown_cause=UC_PACKAGE)
@@ -708,6 +745,39 @@ def offline_items(facts: dict) -> dict:
                     else f"历史回溯 {reached} 条，父链无断点"),
         )
 
+    return items
+
+
+def _offline_remote_items(facts: dict) -> dict:
+    """离线时，那五项**只靠远端总数才能判定**的条目也要出现。
+
+    这五项（PR / Issue / Tag / Release / 分支）只在 `apply_remote_totals()` 里
+    生成，离线路径不调用它 —— 于是它们**整个缺席**，`summarize()` 只看得到 8 条
+    全绿的本地条目，总状态就判成 `complete`，`export.py` 随即给出退出码 0。
+    这就是 P0-2：报告一边说「没有联网，远端是否新增未知」，一边宣告检查通过。
+
+    四态纪律在这里的落法：
+      - 联网才能知道的 → `unknown` + `UC_REMOTE`，**绝不拿本地条数顶上**；
+      - `--no-branches` 是**已知的主动跳过**，判 `skipped` 而不是 `unknown` ——
+        「把知道的事说成不知道」与「把不知道说成知道」同样是谎报。
+    """
+    sd = _self_description({"limits": facts.get("limits") or {},
+                            "options": facts.get("options") or {}})
+    sd.update(facts.get("self_description") or {})
+    counts = facts.get("counts") or {}
+    items = {}
+    for key in ("prs", "issues", "tags", "releases", "branches"):
+        local = counts.get(key, 0)
+        if key == "branches" and sd["no_branches"] is True:
+            items[key] = _item(
+                key, local=local, status=ST_SKIPPED,
+                reason="导出时用了 --no-branches，分支数据本就没导")
+            continue
+        items[key] = _item(
+            key, local=local, remote=None, status=ST_UNKNOWN,
+            unknown_cause=UC_REMOTE,
+            reason="本次没有联网，无法判断远端是否新增",
+            hint="联网后再检查一次即可确认")
     return items
 
 
@@ -1181,26 +1251,44 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
         # 一旦拿到「远端有、本地没有」的具体路径，那就是确凿证据。
         files_skipped = cur_files is not None and cur_files["status"] == ST_SKIPPED
         if tree_diff.get("missing_paths") and not files_skipped:
+            # 数字口径要写清：上面 local/remote 是**文本条数**，这里的
+            # remote_blobs 是**全部 blob 数**。以前把后者写成「远端树共 N 个文件」
+            # 却不说明它与上一列不是一回事，读者会拿它去比「本地 28」。
+            trunc = "（该树已被 GitHub 截断，实际可能更多）" if tree_diff.get("remote_truncated") else ""
             items["files"] = _item(
                 "files", local=(cur_files or {}).get("local"),
                 remote=(cur_files or {}).get("remote"),
                 status=ST_INCOMPLETE,
-                reason=f"远端有 {len(tree_diff['missing_paths'])} 个文件本地没有"
-                       f"（远端树共 {tree_diff['remote_blobs']} 个文件）",
+                reason=f"远端树里 {len(tree_diff['missing_paths'])} 个 blob 本地没有"
+                       f"（该树共 {tree_diff['remote_blobs']} 个 blob，与左侧文本条数不是同一口径）"
+                       f"{trunc}",
                 missing=tree_diff["missing_paths"],
                 hint="再导出一轮即可补齐；文件内容按 blob sha 增量，不会重下未变的文件",
             )
         elif cur_files is not None and cur_files["status"] == ST_COMPLETE:
-            # 本地覆盖了远端全部文件：把「远端有而本地没有 = 0」写清楚。
-            # **只对 complete 追加**：`skipped`（没存文本）与 `unknown`（判不了）
-            # 都不能说「全部覆盖」——后者是「不知道」，并列在一句里会自相矛盾。
-            # **不要**用 remote_blobs 覆盖 local/remote —— 那两个数的口径是
-            # 「文本条数」，remote_blobs 是「全部 blob 数」，混着看会得到
-            # 「本地 28 / 远端 35」这种自相矛盾的一行。
-            cur_files["reason"] = (cur_files.get("reason") or "") + \
-                f"；远端树 {tree_diff.get('remote_blobs')} 个 blob 全部覆盖"
-            if tree_diff.get("extra_paths"):
-                cur_files["reason"] += f"（本地另有 {len(tree_diff['extra_paths'])} 个上游已删除的文件）"
+            # 远端树被 GitHub 截断了：拿到的只是**部分**远端树，本地「覆盖了它」
+            # 证明不了什么。以前这里照旧追加「全部覆盖」并保持 complete ——
+            # 把「只看到一部分」说成「全都在这儿」，正是四态纪律①禁止的事。
+            if tree_diff.get("remote_truncated"):
+                items["files"] = _item(
+                    "files", local=cur_files.get("local"), remote=cur_files.get("remote"),
+                    status=ST_UNKNOWN, unknown_cause=UC_REMOTE,
+                    reason=("远端文件树被 GitHub 截断，只比对了其中一部分，"
+                            "无法确认是否还有本地没导的文件"),
+                    hint="换用 git 数据接口重试，或直接重导一轮后再检查",
+                )
+                cur_files = items["files"]
+            else:
+                # 本地覆盖了远端全部文件：把「远端有而本地没有 = 0」写清楚。
+                # **只对 complete 追加**：`skipped`（没存文本）与 `unknown`（判不了）
+                # 都不能说「全部覆盖」——后者是「不知道」，并列在一句里会自相矛盾。
+                # **不要**用 remote_blobs 覆盖 local/remote —— 那两个数的口径是
+                # 「文本条数」，remote_blobs 是「全部 blob 数」，混着看会得到
+                # 「本地 28 / 远端 35」这种自相矛盾的一行。
+                cur_files["reason"] = (cur_files.get("reason") or "") + \
+                    f"；远端树 {tree_diff.get('remote_blobs')} 个 blob 全部覆盖"
+                if tree_diff.get("extra_paths"):
+                    cur_files["reason"] += f"（本地另有 {len(tree_diff['extra_paths'])} 个上游已删除的文件）"
 
         # -- images：远端树里的图片本地缺哪些 --
         cur_img = items.get("images")
@@ -1216,6 +1304,14 @@ def apply_diffs(items: dict, facts: dict, diffs: dict) -> dict:
                        f"（远端树共 {tree_diff['remote_blobs']} 个 blob）",
                 missing=miss_img,
                 hint="再导出一轮即可；图片按 blob sha 增量，未变的不重下",
+            )
+        elif (tree_diff.get("remote_truncated")
+              and cur_img is not None and cur_img["status"] == ST_COMPLETE):
+            # 与 files 同一条理由：远端树被截断时，「没发现缺图」不等于「图都在」
+            items["images"] = _item(
+                "images", local=cur_img.get("local"), remote=cur_img.get("remote"),
+                status=ST_UNKNOWN, unknown_cause=UC_REMOTE,
+                reason="远端文件树被 GitHub 截断，图片只比对了其中一部分，无法确认是否齐全",
             )
     return items
 
@@ -1253,7 +1349,9 @@ _BRIEF_LOG_TAG = {
     "info": "检查·未知",
 }
 
-# 报告里被点名的两类条目：只有这两种需要用户动手
+# 需要用户动手的条目：只有「不完整」这一类（unknown 是判不了，不是要他改什么）。
+# render_text() 用它给这些行换 `[检查·注意]` 前缀 → gui_core 判成 warn 上黄色，
+# 让十几行里真正要处理的那几条一眼可辨。
 _ACTIONABLE = (ST_INCOMPLETE,)
 
 
@@ -1384,14 +1482,19 @@ def brief(report: dict) -> dict:
         }
 
     if offline:
-        # 离线没跟远端比过：不能夸「已包含全部内容」
+        # 离线没跟远端比过：**不能**判 complete（那等于替远端背书）。
+        # 正常路径下离线报告已经因为五项 `UC_REMOTE` 的 unknown 提前命中上面的
+        # unknown 分支，走不到这里；这条兜底服务于手工构造的报告（只含本地条目），
+        # 它以前硬写 `ST_COMPLETE`，自己就是一个谎报源。
+        unknown_n = len(summary.get("unknown") or [])
+        first = ("本地未发现空洞，但本次没有联网，远端是否新增内容未知。"
+                 if not unknown_n else
+                 f"本地未发现空洞，但本次没有联网：{len(items)} 项里有 {unknown_n} 项"
+                 "远端总数没取到，判不了。")
         return {
             "level": "info",
-            "lines": [
-                "本地未发现空洞，但本次没有联网，远端是否新增内容未知。",
-                "联网后再检查一次即可确认。",
-            ],
-            "status": ST_COMPLETE,
+            "lines": [first, "联网后再检查一次即可确认。"],
+            "status": ST_UNKNOWN,
         }
 
     return {
@@ -1453,7 +1556,7 @@ def render_text(report: dict) -> list:
             nums = f"本地 {left} {unit}"
         status = _STATUS_TEXT.get(it["status"], it["status"])
         reason = it.get("reason") or ""
-        prefix = "[检查]" if it["status"] not in _ACTIONABLE else "[检查]"
+        prefix = "[检查·注意]" if it["status"] in _ACTIONABLE else "[检查]"
         lines.append(f"{prefix} {label}  {status}  {nums}  {reason}".rstrip())
         for hint in [it.get("hint")] if it.get("hint") else []:
             lines.append(f"[检查]    ↳ {hint}")
@@ -1516,6 +1619,10 @@ def render_markdown(report: dict) -> str:
     if offline and summary.get("status") == ST_COMPLETE:
         # 离线模式没跟远端比过：不许写成「完整」
         verdict = "本地未发现空洞（未联网）"
+    elif offline and summary.get("status") == ST_UNKNOWN:
+        # 离线时「无法判断」是**常态**（远端总数一个都没取到），把成因写进结论，
+        # 否则读者会以为包里真有问题。
+        verdict = "未联网，判不了（本地未发现空洞）"
     lines.append(f"**结论：{verdict}**")
     # 两句话总结放在最上面：存到 log/ 里的报告也要能一眼看懂
     if brief_data.get("lines"):
@@ -1593,10 +1700,14 @@ def write_report(out: Path, report: dict) -> tuple:
     """
     out = Path(out)
     log_dir = out / REPORT_DIR
-    log_dir.mkdir(parents=True, exist_ok=True)
     jp = log_dir / REPORT_JSON
     mp = log_dir / REPORT_MD
+    # 路径必须在序列化**之前**进报告：以前 run() 在 write_report() 之后才写这个键，
+    # 于是落盘的 json 里永远没有它 —— 打开存档的人无从知道 md 在哪。
+    report["report_paths"] = {"json": str(jp), "md": str(mp)}
     with ex.cancel_blocked("写出检查报告"):
+        # 建目录也放进静默区：它同样会改磁盘，中断时不该留下半成品目录。
+        log_dir.mkdir(parents=True, exist_ok=True)
         jp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         mp.write_text(render_markdown(report), encoding="utf-8")
     return jp, mp
@@ -1615,7 +1726,7 @@ def run(args) -> dict:
 
     out = Path(getattr(args, "out", "") or "")
     if not out.exists() or not (out / "data").is_dir():
-        ex.log(f"错误: 输出目录里没有 data/ 缓存，不是一个导出包: {out}")
+        ex.log(f"[检查] 错误: 输出目录里没有 data/ 缓存，不是一个导出包: {out}")
         raise SystemExit(1)
 
     offline_only = bool(getattr(args, "check_offline", False))
@@ -1625,7 +1736,7 @@ def run(args) -> dict:
                  or ex.os.environ.get("GITHUB_TOKEN")
                  or ex.os.environ.get("GH_TOKEN") or "")
         if not token:
-            ex.log("错误: 联网检查需要 GITHUB_TOKEN（或改用 --check-offline 只查本地）")
+            ex.log("[检查] 错误: 联网检查需要 GITHUB_TOKEN（或改用 --check-offline 只查本地）")
             raise SystemExit(1)
 
     ex.stage_begin("读取本地包")
@@ -1639,6 +1750,11 @@ def run(args) -> dict:
 
     ex.stage_begin("离线判定")
     items = offline_items(facts)
+    if offline_only:
+        # 五项「只靠远端总数才能判定」的条目在离线时也要出现（P0-2）：
+        # 缺席会让 summarize() 只看得到 8 条全绿的本地条目、总状态判成 complete。
+        # 联网路径不在这里补 —— apply_remote_totals() 会按真实总数重建它们。
+        items.update(_offline_remote_items(facts))
     ex.progress("离线判定", 1, 1, f"{len(items)} 项已判定")
 
     if offline_only:
@@ -1646,7 +1762,7 @@ def run(args) -> dict:
     else:
         repo = facts.get("repo") or getattr(args, "repo", "") or ""
         if not repo:
-            ex.log("错误: 包里没有记录仓库名（meta.repo），无法联网比对")
+            ex.log("[检查] 错误: 包里没有记录仓库名（meta.repo），无法联网比对")
             raise SystemExit(1)
 
         ex.stage_begin("远端总数")
@@ -1675,13 +1791,12 @@ def run(args) -> dict:
 
     report = build_report(facts, items)
     ex.stage_begin("写出报告")
-    jp, mp = write_report(out, report)
+    jp, mp = write_report(out, report)   # 内部会把 report_paths 写进 report
     for line in render_text(report):
         ex.log(line)
     ex.log(f"[检查] 报告：{jp}")
     ex.log(f"[检查] 报告：{mp}")
     ex.progress("写出报告", 1, 1, mp.name)
-    report["report_paths"] = {"json": str(jp), "md": str(mp)}
     return report
 
 

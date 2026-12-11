@@ -17,7 +17,7 @@
 # 联网模式下必须「退出码 0 且 summary.status=complete」；
 # -Offline 只查本地、没跟远端比过，按四态纪律**不允许**判 complete
 # （PR-2 修完之后离线总状态会是 unknown、退出码 2）。
-# 所以离线模式只要求「总状态被显式打印出来、且不是 complete」——
+# 所以离线模式要求「退出码 2 且总状态不是 complete」——
 # 写成「退出码必须 0」会让 PR-2 一合入，这条验收就永远红。
 
 param(
@@ -124,9 +124,10 @@ function Test-ExitCode {
     param([int]$Code, [bool]$OfflineMode)
     $errs = @()
     if ($OfflineMode) {
-        # 离线允许 0（本地无洞且老逻辑仍判 complete）或 2（PR-2 之后判 unknown）
-        if ($Code -ne 0 -and $Code -ne 2) {
-            $errs += "离线检查退出码异常：$Code（期望 0 或 2）"
+        # 离线**只接受 2**：PR-2 之后离线五项一律 unknown(remote)，总状态不可能是
+        # complete，退出码 0 等于「没联网却宣称完整」。这里不再留 0 的口子。
+        if ($Code -ne 2) {
+            $errs += "离线检查退出码 $Code（期望 2）：离线不许判 complete"
         }
     } elseif ($Code -ne 0) {
         $errs += "联网检查退出码 $Code（期望 0）：检查结论不是 complete，本包验收不通过"
@@ -168,6 +169,9 @@ function Test-ReportContract {
         $errs += "报告 summary.status 为空"
     } elseif (-not $OfflineMode -and $status -ne "complete") {
         $errs += "联网检查总状态为 $status（期望 complete）"
+    } elseif ($OfflineMode -and $status -eq "complete") {
+        # 离线没跟远端比过，判 complete 就是谎报（unknown / incomplete 都合法）
+        $errs += "离线检查总状态为 complete（期望 unknown 或 incomplete）：没联网不能宣称完整"
     }
     return ,$errs
 }
@@ -201,16 +205,18 @@ function Test-CommentItems {
     return ,$errs
 }
 
-function Warning-OfflineComplete {
+function Test-OfflineCompleteClaim {
+    # 离线判 complete 是**失败**，不是告警：这句话一旦被当成结论，
+    # 用户就会拿一个没跟远端比过的包当「已验证完整」。
     param($Report, [bool]$OfflineMode)
-    $warns = @()
+    $errs = @()
     if ($OfflineMode -and $Report -and $Report.summary) {
         if ([string]$Report.summary.status -eq "complete") {
-            $warns += ("离线检查把总状态判成了 complete —— 没联网就不该宣称完整。" +
-                       "本脚本此处只告警不失败（改判 unknown 属 PR-2），但请勿把这句当作完整性证明。")
+            $errs += ("离线检查把总状态判成了 complete —— 没联网就不该宣称完整。" +
+                      "离线五项（PR/Issue/Tag/Release/分支）只能是 unknown，--no-branches 时为 skipped。")
         }
     }
-    return ,$warns
+    return ,$errs
 }
 
 # --- 4. -SelfVerify：用合成坏数据反证断言层不是摆设 ---
@@ -232,6 +238,7 @@ if ($SelfVerify) {
     Add-Case "联网 退出码 0 -> 通过" (Test-ExitCode 0 $false) $false
     Add-Case "联网 退出码 2 -> 失败" (Test-ExitCode 2 $false) $true
     Add-Case "离线 退出码 2 -> 通过" (Test-ExitCode 2 $true) $false
+    Add-Case "离线 退出码 0 -> 失败（不许判 complete）" (Test-ExitCode 0 $true) $true
     Add-Case "离线 退出码 1 -> 失败" (Test-ExitCode 1 $true) $true
 
     $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("acc-sv-" + [guid]::NewGuid().ToString("N"))
@@ -248,13 +255,16 @@ if ($SelfVerify) {
         Add-Case "联网 status=incomplete -> 失败" (Test-ReportContract $rIncomplete $false) $true
         Add-Case "离线 status=incomplete -> 通过" (Test-ReportContract $rIncomplete $true) $false
 
-        # 离线判 complete 不在这里 Fail：PR-2 落地前离线检查仍可能给出 complete，
-        # 现在收紧会让 PR-1 自己的离线验收通不过。由 Warning-OfflineComplete 单独告警。
+        # PR-2 之后离线不许判 complete：这条由「不 Fail」反转为「Fail」。
         $rLie = [pscustomobject]@{ schema = 3; summary = [pscustomobject]@{ status = "complete" }; items = @() }
-        Add-Case "离线 status=complete -> 不 Fail（仅告警）" (Test-ReportContract $rLie $true) $false
+        Add-Case "离线 status=complete -> 失败" (Test-ReportContract $rLie $true) $true
         Add-Case "联网 status=complete -> 通过" (Test-ReportContract $rLie $false) $false
-        Add-Case "离线 complete 触发告警" (Warning-OfflineComplete $rLie $true) $true
-        Add-Case "联网 complete 不告警" (Warning-OfflineComplete $rLie $false) $false
+        Add-Case "离线 complete 断言失败" (Test-OfflineCompleteClaim $rLie $true) $true
+        Add-Case "联网 complete 不触发离线断言" (Test-OfflineCompleteClaim $rLie $false) $false
+
+        $rUnknown = [pscustomobject]@{ schema = 3; summary = [pscustomobject]@{ status = "unknown" }; items = @() }
+        Add-Case "离线 status=unknown -> 通过" (Test-ReportContract $rUnknown $true) $false
+        Add-Case "离线 unknown 不触发 complete 断言" (Test-OfflineCompleteClaim $rUnknown $true) $false
 
         $rOld = [pscustomobject]@{ schema = 1; summary = [pscustomobject]@{ status = "complete" }; items = @() }
         Add-Case "schema 过低 -> 失败" (Test-ReportContract $rOld $false) $true
@@ -354,10 +364,9 @@ try {
 }
 $errs = @()
 $errs += Test-ReportContract $r ([bool]$Offline)
+$errs += Test-OfflineCompleteClaim $r ([bool]$Offline)
 if ($errs.Count -gt 0) { Fail ($errs -join "`n       ") }
 Ok "报告 schema=$($r.schema)，总状态 summary.status=$($r.summary.status)"
-$offlineWarns = Warning-OfflineComplete $r ([bool]$Offline)
-foreach ($w in $offlineWarns) { Warn $w }
 
 # PR 评论的严格判据需要 prs.js 里的成功标记；读不到就跳过严格判定并明确说明。
 $prs = $null
