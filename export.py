@@ -2960,7 +2960,12 @@ def export(args) -> Path:
                     }
                     for c in c_commits[:RELEASE_COMPARE_MAX_COMMITS]
                 ]
-                compare["files"] = [map_file(f) for f in (raw_cmp.get("files") or [])[:200]]
+                # 裁剪了就必须说：否则用户看到 100 条提交，以为这个版本就这么多，
+                # 而 total_commits 明明写着 400，两处数字打架又都不解释。
+                compare["truncated"] = len(c_commits) > RELEASE_COMPARE_MAX_COMMITS
+                raw_files = raw_cmp.get("files") or []
+                compare["files"] = [map_file(f) for f in raw_files[:200]]
+                compare["files_truncated"] = len(raw_files) > 200
                 compare["ahead_by"] = raw_cmp.get("ahead_by")
                 compare["behind_by"] = raw_cmp.get("behind_by")
                 compare["status"] = raw_cmp.get("status")

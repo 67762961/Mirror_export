@@ -2052,6 +2052,9 @@
           </div>
         </div>` : ""}
       <h2 class="h2">Commits (${cmp.total_commits != null ? cmp.total_commits : commits.length})</h2>
+      ${cmp.truncated
+        ? `<p class="muted small" style="margin-top:0">提交列表已截断，仅显示最近 ${commits.length} / ${cmp.total_commits != null ? cmp.total_commits : "?"} 条</p>`
+        : ""}
       ${cmp.error ? `<div class="warn-box">对比失败：${esc(cmp.error)}</div>` : ""}
       <div class="list" style="margin-bottom:18px">
         ${commits.length
@@ -2070,6 +2073,7 @@
           : `<div class="empty">无 commit 对比数据${cmp.base ? "" : "（可能是首个 Release，无上一 tag）"}</div>`}
       </div>
       <h2 class="h2">文件变更 (${files.length})</h2>
+      ${cmp.files_truncated ? `<p class="muted small" style="margin-top:0">文件列表已截断，仅显示前 ${files.length} 个</p>` : ""}
       ${files.length
         ? files.map(fileDiffHtml).join("")
         : `<div class="empty">无文件变更或未导出 diff</div>`}
