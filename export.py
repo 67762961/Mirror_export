@@ -2455,6 +2455,20 @@ def comment_reuse_ok(kind: str, old: dict | None) -> bool:
     return bool(old.get("comments_fetched"))
 
 
+def pr_files_done(old: dict | None) -> bool:
+    """PR 的文件 diff 是否**确实**在手里。
+
+    只看 ``files_fetched`` 会永不自愈：标记一旦落盘就是 True，之后无论
+    ``files`` 被清空（早期版本 bug、手工改包、中断在写盘中间）还是本来就
+    没写进去，判据都照样命中，那一轮就永远不再重抓。
+
+    真实的 PR 不可能「改了 0 个文件」——GitHub 的 PR 至少有一个变更文件
+    （空 PR 无法创建）。所以 ``files`` 为空一律判「没抓到」，本轮重抓一次。
+    代价是极少数被上游回滚成空 diff 的 PR 每轮多 3 个请求，可接受。
+    """
+    return bool(isinstance(old, dict) and old.get("files"))
+
+
 def pr_reuse_ok(old: dict | None, pr: dict, incremental: bool, skip_details: bool) -> bool:
     """整个 PR 条目能否整条复用（详情 + 评论都确认过、且 updated_at 未变）。"""
     return bool(
@@ -2462,7 +2476,7 @@ def pr_reuse_ok(old: dict | None, pr: dict, incremental: bool, skip_details: boo
         and not skip_details
         and isinstance(old, dict)
         and old.get("updated_at") == pr.get("updated_at")
-        and (old.get("files_fetched") or old.get("files"))
+        and pr_files_done(old)
         and comment_reuse_ok("pr", old)
     )
 
