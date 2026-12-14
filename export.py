@@ -2605,6 +2605,35 @@ def pr_files_done(old: dict | None) -> bool:
     return bool(isinstance(old, dict) and old.get("files"))
 
 
+def release_compare_reuse_ok(old: dict | None, rel: dict, cur_head_sha: str | None,
+                             incremental: bool) -> bool:
+    """上轮的 release compare 能否直接复用（唯一实现，单测直接覆盖）。
+
+    四个条件都必须成立：增量模式、上轮确实算过 compare、``published_at`` 未变、
+    **head_sha 判据两边信息量对等**。
+
+    最后一条是关键，也是本函数存在的理由：旧实现要求 ``cur_head_sha is not None``
+    ——只要本轮拿不到 tag 指向的 sha 就强制重拉。而 ``cur_head_sha`` 来自
+    ``tag_sha``，后者只覆盖 ``--max-tags`` 窗口内的 tag；release 的 tag 落在
+    窗口外、或 tag 已被删除时**恒为 None**，于是那些 release 每一轮都重拉
+    compare（每个 1~2 个请求），不是 PR.md 早先写的「一次性代价」。
+
+    正确口径是「未知对未知可以复用」：
+
+    · 本轮有 sha、上轮也有 → 必须相等（tag 被强推移动过就要重拉）；
+    · 本轮有 sha、上轮没有 → 信息量变好了，重拉一次补齐（老包一次性代价）；
+    · 本轮没有 sha → 无论如何都拿不到更好的结果，重拉是纯浪费，允许复用。
+    """
+    if not (incremental and isinstance(old, dict) and old.get("compare") is not None):
+        return False
+    if old.get("published_at") != rel.get("published_at"):
+        return False
+    old_head_sha = (old.get("compare") or {}).get("head_sha")
+    if cur_head_sha is None:
+        return True
+    return old_head_sha == cur_head_sha
+
+
 def pr_commits_done(old: dict | None) -> bool:
     """PR 的提交列表是否**确实**在手里。
 
@@ -3011,17 +3040,7 @@ def export(args) -> Path:
         # 否则命中缓存时 related_pr_nums 缺失，回填段会把 related_prs 覆盖成 []。
         body = rel.get("body") or ""
         rel["related_pr_nums"] = sorted({int(x) for x in re.findall(r"#(\d+)", body)})
-        old_cmp = (old or {}).get("compare") or {}
-        if (
-            incremental
-            and old
-            and old.get("compare") is not None
-            and old.get("published_at") == rel.get("published_at")
-            # head_sha 对不上说明 tag 移动过，必须重拉；老包没有该字段时
-            # （None）同样重拉一轮——一次性的代价，换来之后判据可靠。
-            and cur_head_sha is not None
-            and old_cmp.get("head_sha") == cur_head_sha
-        ):
+        if release_compare_reuse_ok(old, rel, cur_head_sha, incremental):
             rel["compare"] = old["compare"]
             progress("Release 对比", i + 1, len(releases), f"{tag}（缓存）")
             continue

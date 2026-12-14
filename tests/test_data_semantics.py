@@ -194,6 +194,43 @@ class PrTruncationFlagsTest(unittest.TestCase):
         self.assertFalse(any(f.values()))
 
 
+class ReleaseCompareReuseTest(unittest.TestCase):
+    """release compare 的复用判据（#5：未知 head_sha 不许每轮重拉）。"""
+
+    REL = {"tag_name": "v1.0.0", "published_at": "2026-01-01T00:00:00Z"}
+
+    def _old(self, head_sha, published_at="2026-01-01T00:00:00Z"):
+        return {"tag_name": "v1.0.0", "published_at": published_at,
+                "compare": {"head_sha": head_sha, "commits": []}}
+
+    def test_unknown_head_sha_reuses(self):
+        """本轮拿不到 tag sha（tag 在 --max-tags 窗口外）→ 重拉也没用，复用。"""
+        self.assertTrue(ex.release_compare_reuse_ok(self._old(None), self.REL, None, True))
+
+    def test_matching_head_sha_reuses(self):
+        self.assertTrue(ex.release_compare_reuse_ok(self._old("abc"), self.REL, "abc", True))
+
+    def test_moved_tag_refetches(self):
+        """tag 被强推移动到别的提交（published_at 一个字没变）→ 必须重拉。"""
+        self.assertFalse(ex.release_compare_reuse_ok(self._old("abc"), self.REL, "def", True))
+
+    def test_legacy_missing_head_sha_upgrades_once(self):
+        """老包没有 head_sha、本轮拿到了 → 重拉一次补齐（信息量变好）。"""
+        self.assertFalse(ex.release_compare_reuse_ok(self._old(None), self.REL, "abc", True))
+
+    def test_published_at_changed_refetches(self):
+        """Release 正文/时间变了 → 必须重拉 compare。"""
+        self.assertFalse(ex.release_compare_reuse_ok(
+            self._old("abc", published_at="2025-12-31T00:00:00Z"), self.REL, "abc", True))
+
+    def test_no_previous_compare_refetches(self):
+        self.assertFalse(ex.release_compare_reuse_ok(
+            {"tag_name": "v1.0.0", "compare": None}, self.REL, "abc", True))
+
+    def test_non_incremental_never_reuses(self):
+        self.assertFalse(ex.release_compare_reuse_ok(self._old("abc"), self.REL, "abc", False))
+
+
 class HasDiffTwoStatesTest(unittest.TestCase):
     """P0-5：has_diff 只表示「真抓到过 diff」，不表示「有 files 键」。"""
 
