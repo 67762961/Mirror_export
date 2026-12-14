@@ -19,6 +19,7 @@ GitHub 只读镜像导出器
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import gzip
 import hashlib
@@ -72,8 +73,14 @@ BINARY_EXT = {
 SKIP_DIR_PREFIX = (".git/", "node_modules/", ".venv/", "__pycache__/")
 
 
-def log(msg: str) -> None:
-    """把一行输出到 stdout。
+# stdout 的写锁：并发段（`parallel_map` 的多个 worker）会各自打日志，
+# 而 `print` 内部是「多次 write」，两个线程交错时会把两行切开，
+# 甚至把 `__PROGRESS__{json}` 机器行撕成两半——GUI 侧解析失败就丢掉这一帧。
+_PRINT_LOCK = threading.Lock()
+
+
+def _safe_print(msg: str) -> None:
+    """往 stdout 写一行，**编码失败不抛**，且整行原子输出。
 
     中文 Windows 的控制台编码是 GBK，遇到 GBK 里没有的字符（`↳`、emoji、
     别的 CJK 扩展字符）时 `print` 会抛 UnicodeEncodeError，把整轮导出/检查
@@ -81,12 +88,21 @@ def log(msg: str) -> None:
     `↳`），以及**上游可控文本**（commit message / PR 标题里带的 emoji）。
     因此这里统一兜底：编码失败时按目标编码替换成 `?` 再输出，绝不让一行日志
     崩掉整个流程。GUI 侧的 stdout 是 UTF-8 管道，不会走到这个分支。
+
+    加锁是为了并发段：锁的粒度是「整行」，调用方不需要自己再锁。
     """
-    try:
-        print(msg, flush=True)
-    except UnicodeEncodeError:
-        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
-        print(msg.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
+    with _PRINT_LOCK:
+        try:
+            print(msg, flush=True)
+        except UnicodeEncodeError:
+            enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+            print(msg.encode(enc, errors="replace").decode(enc, errors="replace"),
+                  flush=True)
+
+
+def log(msg: str) -> None:
+    """把一行输出到 stdout（编码兜底 + 整行原子，见 `_safe_print`）。"""
+    _safe_print(msg)
 
 
 # --- 协作式中断 ---
@@ -235,6 +251,16 @@ class _RateGate:
 
     与 `_rate_limit_wait` 的分工：那个处理**服务端告知的**限流（Retry-After /
     Reset），这里处理**客户端自救**（主动控制发送速率，尽量别去撞）。
+
+    ⚠ 时间基准必须是 `time.monotonic()`，**不能**用 `time.time()`：`_next_at` 是
+    一个「未来时刻」的绝对时间戳，用墙钟的话，NTP 校时或用户手动改时间往回跳
+    1 分钟，`_next_at` 就停在「1 分钟后」，而 `delay = at - now` 一直是 60s——
+    **整个池子被冻住**（6 个 worker 全卡在 `wait()` 里，导出看着像挂了）。
+    单调钟只会前进，`_next_at` 的语义（「相对于现在多久之后」）才成立。
+    `_next_at` 初值 0.0 对单调钟同样成立（开机计时总是 > 0）。
+
+    注意 `_rate_limit_wait()` 里的 `int(time.time())` **不能**跟着改：那是拿去和
+    服务端 `X-RateLimit-Reset`（Unix epoch 秒）比大小的，换单调钟就永远对不上。
     """
 
     def __init__(self, rate: float) -> None:
@@ -245,7 +271,7 @@ class _RateGate:
     def wait(self) -> None:
         """取一个发送许可；不够就按可中断方式等待。"""
         with self._lock:
-            now = time.time()
+            now = time.monotonic()
             at = max(now, self._next_at)
             self._next_at = at + self._min_interval
             delay = at - now
@@ -263,7 +289,7 @@ class _RateGate:
         「各自退避」。
         """
         with self._lock:
-            self._next_at = max(self._next_at, time.time() + max(0.0, seconds))
+            self._next_at = max(self._next_at, time.monotonic() + max(0.0, seconds))
 
 
 _GATE = _RateGate(PARALLEL_RATE)
@@ -352,6 +378,15 @@ def parallel_map(fn, items, what: str = "", on_done=None):
             except ExportCancelled:
                 stop.set()
                 return
+            except BaseException as e:  # noqa: BLE001 - 闸门自身出错也必须让主线程知道
+                # 以前只接 ExportCancelled：闸门抛别的异常（`_sleep` 里被中断之外的
+                # 任何错误、`time.monotonic()` 被 patch 成坏值等）会让这个 worker
+                # **静默死掉**，而 `stop` 从未置位 → 主线程的死亡检测被
+                # `stop.is_set()` 挡住 → 永远等不到结果，整轮导出挂死（没有任何日志）。
+                # 这里把异常带回主线程记 warn，再继续取下一个任务（`continue`
+                # 而不是 `return`），其余 worker 还能推进。
+                finished.put((idx, None, e))
+                continue
             try:
                 finished.put((idx, fn(item), None))
             except ExportCancelled:
@@ -374,7 +409,13 @@ def parallel_map(fn, items, what: str = "", on_done=None):
                 idx, result, err = finished.get(timeout=CANCEL_SLICE)
             except queue.Empty:
                 # 没有新结果不是异常：继续查中断，别死等
-                if stop.is_set() and not any(w.is_alive() for w in workers):
+                #
+                # ⚠ **不加 `stop.is_set()` 门控**：worker 因闸门异常死掉时 stop
+                # 从未置位，加了门控就永远检测不到「全部 worker 已死」，主线程挂死。
+                # 反过来「stop 已置位但还有 worker 活着」也不需要在这里 break——
+                # `stop` 只在中止路径上置位，那时要么 `check_cancel()` 已经抛出去，
+                # 要么 worker 正在收尾，继续转圈查中断才是对的。
+                if not any(w.is_alive() for w in workers):
                     break
                 continue
             results[idx] = result
@@ -516,6 +557,15 @@ class _HttpPool:
 
 _POOL = _HttpPool()
 
+# 进程退出时归还所有空闲连接。不注册也不会崩（OS 会回收），但：
+#   1. GUI 同一进程内会连续导出多次，空闲连接攒在池子里；不显式关掉，
+#      用户的「导出完成」与端口释放之间没有确定的先后。
+#   2. `close_all()` 本来就写好了，没人调用等于死代码——这种「写了但没接上」
+#      的清理逻辑最容易被误当成已生效。
+# 放在 `_POOL` 定义之后：注册时函数已存在，且 `atexit` 是「注册即持有引用」，
+# 不依赖模块后续是否还被 import。
+atexit.register(_POOL.close_all)
+
 
 def _pooled_fetch(req, timeout: float):
     """走连接池的一次请求；异常语义与 `urllib.request.urlopen` 保持一致。
@@ -563,6 +613,16 @@ def _pooled_fetch(req, timeout: float):
             # 不在这里继续重试，交给上层 http_get 的重试循环（它有退避与计数）。
             _POOL.discard(conn)
             raise
+    except BaseException:
+        # 非白名单异常（`ssl.SSLError` / `OSError` / `TimeoutError` / 任何运行时错误）：
+        # 连接状态未知，**必须 discard 再上抛**。以前这里没有兜底，异常从 try 里
+        # 直接冒出去，`conn` 既不归还也不关闭 —— 长时间导出（几千个请求）会耗尽
+        # 本地端口，表现为「跑到一半所有请求都失败」。
+        #
+        # 与上面「读正文失败」分支同口径；`_close_quietly` 吞异常，所以对已经
+        # discard 过的旧 `conn` 再 discard 一次是幂等的（`_new_conn` 抛错时就会走到）。
+        _POOL.discard(conn)
+        raise
 
     try:
         payload = resp.read()
@@ -643,9 +703,15 @@ def _rate_limit_wait(headers) -> float | None:
 
     remaining = _header_get(headers, "X-RateLimit-Remaining")
     if remaining.strip() == "0":
-        reset = _header_get(headers, "X-RateLimit-Reset")
+        reset = _header_get(headers, "X-RateLimit-Reset").strip()
+        # Reset 缺失 / 为空时不能算 `int(0) - now + 1`：那是个很大的负数，
+        # 下面的 `wait > 0` 直接跳过、返回 1.0，等于「配额已用尽却只等 1 秒
+        # 就继续硬打」，下一次请求必然又是 403，把重试次数白白耗光。
+        # 与 http_get 成功路径同口径：没给时间就按官方第三段等 60s。
+        if not reset:
+            return 60.0
         try:
-            wait = int(reset or 0) - int(time.time()) + 1
+            wait = int(reset) - int(time.time()) + 1
         except (TypeError, ValueError):
             return 60.0
         return max(1.0, float(wait)) if wait > 0 else 1.0
@@ -670,11 +736,21 @@ def _looks_like_rate_limit(detail: str) -> bool:
     return "rate limit" in low
 
 
-def _gzip_decode(body: bytes, headers: dict) -> bytes:
+class GzipDecodeError(RuntimeError):
+    """响应声明了 gzip，但正文解不开。
+
+    为什么要一个专门的异常，而不是继续「失败就按明文返回」：回退成**仍是 gzip
+    的字节**只是把崩溃点往后推——`json.loads` / `body.decode("utf-8")` 会抛
+    `UnicodeDecodeError`，而那是**没有**被 `http_get` / `graphql_post` 的
+    except 覆盖的类型，串行调用点会直接「导出失败」退出、并发段静默缺数据。
+    抛一个自己人认识的异常，才能落在「重试 → 耗尽后给可读提示」这条正路上。
+    """
+
+
+def _gzip_decode(body: bytes, headers: dict, strict: bool = True) -> bytes:
     """按 `Content-Encoding` 解压响应正文；非 gzip 时原样返回。
 
-    解码失败**不抛**：按明文处理比打死整轮导出好——真乱码会在后面的
-    `json.loads` 或写盘处暴露。失败形态有三类，**必须全部接住**：
+    失败形态有三类，**必须全部接住**：
 
     - `gzip.BadGzipFile`：代理声明 gzip 却发明文（`OSError` 子类）；
     - `EOFError`：合法 gzip 流被截断；
@@ -683,16 +759,30 @@ def _gzip_decode(body: bytes, headers: dict) -> bytes:
       except：串行调用点直接「导出失败」退出，并发段只留一行 `[warn]` 并
       静默丢数据。
 
+    `strict` 决定失败后的动作，两种都要：
+
+    - `True`（默认，**成功路径用**）：抛 `GzipDecodeError`，交给重试循环；
+    - `False`（**只给拼错误详情的路径用**）：按明文返回。那几处只取 `[:300]`
+      拼提示，正文本来就是 best-effort，不该因为一个坏流把「403 权限不足」
+      变成另一个异常、把真正的失败原因盖掉。
+
+    **多值头**：`Content-Encoding` 允许逗号列表（代理常加 `, identity`）。旧实现
+    用 `enc != "gzip"` 精确匹配，遇到 `gzip, br` 会**静默不解压**，把 gzip 字节
+    当明文交给 `json.loads`。
+
     三个接入点缺一不可：`http_get` 成功路径、`http_get` 错误路径（`HTTPError`
     的 body 同样可能是 gzip 的，漏了会让错误提示变乱码）、`graphql_post`。
     """
     enc = _header_get(headers, "Content-Encoding").lower()
-    if enc != "gzip" or not body:
+    codings = [c.strip() for c in enc.split(",") if c.strip()]
+    if "gzip" not in codings or not body:
         return body
     try:
         return gzip.decompress(body)
-    except (OSError, EOFError, zlib.error):
-        return body
+    except (OSError, EOFError, zlib.error) as e:
+        if not strict:
+            return body
+        raise GzipDecodeError(f"响应解压失败: {type(e).__name__}: {e}") from e
 
 
 # --- 阶段表：顺序即执行顺序，权重只影响进度条平滑度，不影响导出行为 ---
@@ -844,7 +934,10 @@ def progress(stage: str, done: int, total: int, note: str = "") -> None:
         "stage_n": len(live_weight),
         "overall": overall,
     }
-    print("__PROGRESS__" + json.dumps(payload, ensure_ascii=False), flush=True)
+    # 必须与 log() 共用同一个出口：机器行里同样带上游可控文本（note 就是
+    # commit 首行 / PR 标题），GBK 控制台下同样会抛 UnicodeEncodeError；
+    # 而这一行的崩溃点在进度上报里，会把整轮导出打死在一个「只是显示」的地方。
+    _safe_print("__PROGRESS__" + json.dumps(payload, ensure_ascii=False))
 
 
 def stage_begin(stage: str, total: int = 0) -> None:
@@ -910,7 +1003,29 @@ def _transport_hint(err) -> str:
         return "（连接未建立；检查代理 / 防火墙设置）"
     if isinstance(err, TimeoutError):
         return "（读取超时；网络较慢或响应过大，可重试）"
+    if isinstance(err, GzipDecodeError):
+        # 常见成因：中间代理改写了 Content-Encoding，或响应流在中途被截断。
+        return "（响应正文解压失败，通常是代理改写了 Content-Encoding 或流被截断；可重试）"
     return "（连接异常，可重试）"
+
+
+def _read_error_body(err, what: str = "") -> bytes:
+    """读 `HTTPError` 的正文；读失败**不许**逃逸成 `IncompleteRead`。
+
+    为什么需要这一层：`err.read()` 走的是同一条可放弃通道，但它抛出的
+    `http.client.IncompleteRead` 是 `HTTPException` 子类，**既不是 `HTTPError`
+    也不是 `URLError` / `OSError`**——而我们调用它的位置**就在** `except
+    HTTPError` 块内部。异常从自己的 except 块里冒出去，没有任何外层分支接得住，
+    会直接打死整轮导出。
+
+    读不到正文并不影响判定：状态码已经拿到了，提示可以降级成「HTTP 403 for
+    <url>」。所以这里吞掉并返回空字节，只留一行 `[warn]` 说明正文没读到。
+    """
+    try:
+        return _io_call(lambda: err.read(), what)
+    except (http.client.HTTPException, OSError) as e:
+        log(f"  [warn] 读取错误正文失败（{type(e).__name__}），按无正文处理: {e}")
+        return b""
 
 
 def http_get(url: str, token: str | None, accept: str = "application/vnd.github+json"):
@@ -940,11 +1055,16 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
             # that depends on an exact remaining count"），于是「剩 4 次」就停下来
             # 干等一小时的情况完全没必要——真用完会在下一次请求拿 403。
             if remaining.strip() == "0":
-                reset = _header_get(resp_headers, "X-RateLimit-Reset")
-                try:
-                    wait = int(reset or 0) - int(time.time()) + 1
-                except (TypeError, ValueError):
-                    wait = 60
+                reset = _header_get(resp_headers, "X-RateLimit-Reset").strip()
+                # Reset 缺失时不能算 `int(0) - now + 1`：那是个很大的负数，
+                # 下面的 `if wait > 0` 直接跳过等待，等于「配额已用尽却继续硬打」。
+                # 与 _rate_limit_wait 同口径：没给时间就按官方第三段等 60s。
+                wait = 60
+                if reset:
+                    try:
+                        wait = int(reset) - int(time.time()) + 1
+                    except (TypeError, ValueError):
+                        wait = 60
                 if wait > 0:
                     # 日志要说**实际**睡多久：单次等待被截到 RATE_LIMIT_NAP_MAX，
                     # 而 reset 可能在一小时后。写成「等待 1092s」会让人以为
@@ -966,8 +1086,8 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                     # 没有 Retry-After、也没有 Reset 头时不能无脑等 60s：
                     # 权限不足的 403 长得一模一样，白等 3×60s 才报错会让人以为卡死。
                     # 先读一下错误正文，确认是不是限流文案。
-                    raw_probe = _io_call(lambda err=e: err.read(), url)
-                    detail = _gzip_decode(raw_probe, dict(e.headers or {})).decode(
+                    raw_probe = _read_error_body(e, url)
+                    detail = _gzip_decode(raw_probe, dict(e.headers or {}), strict=False).decode(
                         "utf-8", errors="replace")[:300]
                     if not _looks_like_rate_limit(detail):
                         raise RuntimeError(
@@ -990,15 +1110,24 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                 continue
             # 错误正文同样可能卡在网络上（服务端先发头再慢吞吞吐 body），走同一条可放弃通道；
             # 且它同样可能是 gzip 的——不解压会让 detail 变成一片乱码。
-            raw_detail = _io_call(lambda err=e: err.read(), url)
-            detail = _gzip_decode(raw_detail, dict(e.headers or {})).decode(
+            raw_detail = _read_error_body(e, url)
+            detail = _gzip_decode(raw_detail, dict(e.headers or {}), strict=False).decode(
                 "utf-8", errors="replace")[:300]
             raise RuntimeError(
                 f"HTTP {e.code} for {url}{_http_error_hint(e.code)}: {detail}"
             ) from e
         except urllib.error.URLError as e:
-            _sleep(BACKOFF ** attempt)
+            # 与传输层中断同口径：可继续的降级也要留一行痕迹，否则用户只看到
+            # 「重试耗尽」的最终报错，不知道中间到底发生了什么。
             last_err = e
+            log(f"  [warn] 连接失败（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
+                f"{type(e).__name__}: {e}")
+            _sleep(BACKOFF ** attempt)
+        except GzipDecodeError as e:
+            # 成功路径解压失败：可重试（多半是代理 / 中间设备偶发改写或截断）。
+            last_err = e
+            log(f"  [warn] 响应解压失败（第 {attempt + 1}/{MAX_RETRIES} 次），重试: {e}")
+            _sleep(BACKOFF ** attempt)
         except (http.client.HTTPException, OSError) as e:
             # 传输层中断：连接被对端断开、正文没读完、状态行残缺、超时。
             #
@@ -1077,6 +1206,10 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
         if not batch:
             break
         if not isinstance(batch, list):
+            # 与 `paginate` 对齐：非 list 响应（单对象）也要收下再停。
+            # 旧实现直接 break，那条数据被静默丢弃——调用方拿到的是「翻页
+            # 正常结束」，完全看不出少了一条。
+            items.append(batch)
             break
         for it in batch:
             if skip is not None and skip(it):
@@ -1505,11 +1638,13 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
             if e.code in (403, 429):
                 wait = _rate_limit_wait(e.headers)
                 if wait is None:
-                    raw_probe = _io_call(lambda err=e: err.read(), "graphql")
-                    detail = _gzip_decode(raw_probe, dict(e.headers or {})).decode(
+                    raw_probe = _read_error_body(e, "graphql")
+                    detail = _gzip_decode(raw_probe, dict(e.headers or {}), strict=False).decode(
                         "utf-8", errors="replace")[:300]
                     if not _looks_like_rate_limit(detail):
-                        raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
+                        raise RuntimeError(
+                            f"GraphQL HTTP {e.code}{_http_error_hint(e.code)}: {detail}"
+                        ) from e
                     wait = 60.0
                     log(f"  [rate-limit] GraphQL HTTP {e.code}"
                         f"（无 Retry-After / Reset），按 {wait:.0f}s 退避 ...")
@@ -1522,13 +1657,23 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
                 continue
-            raw_detail = _io_call(lambda err=e: err.read(), "graphql")
-            detail = _gzip_decode(raw_detail, dict(e.headers or {})).decode(
+            raw_detail = _read_error_body(e, "graphql")
+            detail = _gzip_decode(raw_detail, dict(e.headers or {}), strict=False).decode(
                 "utf-8", errors="replace")[:300]
-            raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
+            raise RuntimeError(
+                f"GraphQL HTTP {e.code}{_http_error_hint(e.code)}: {detail}"
+            ) from e
         except urllib.error.URLError as e:
-            _sleep(BACKOFF ** attempt)
+            # 与 http_get 同口径：可继续的降级留一行痕迹。
             last_err = e
+            log(f"  [warn] GraphQL 连接失败（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
+                f"{type(e).__name__}: {e}")
+            _sleep(BACKOFF ** attempt)
+        except GzipDecodeError as e:
+            # 与 http_get 同一修法：坏流要能被重试，而不是变成 UnicodeDecodeError。
+            last_err = e
+            log(f"  [warn] GraphQL 响应解压失败（第 {attempt + 1}/{MAX_RETRIES} 次），重试: {e}")
+            _sleep(BACKOFF ** attempt)
         except (http.client.HTTPException, OSError) as e:
             # 与 http_get 同一漏洞、同一修法：IncompleteRead 等传输层中断
             # 既不是 HTTPError 也不是 URLError，以前会直接冒泡打死整轮检查。
@@ -1537,7 +1682,11 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
             log(f"  [warn] GraphQL 连接中断（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
                 f"{type(e).__name__}: {e}")
             _sleep(BACKOFF ** attempt)
-    raise RuntimeError(f"GraphQL 请求失败{_transport_hint(last_err)}: {last_err}")
+    code = getattr(last_err, "code", None)
+    raise RuntimeError(
+        f"GraphQL 请求失败{_http_error_hint(code)}: "
+        f"{_transport_hint(last_err)}{last_err}"
+    )
 
 
 def map_html_to_aliases(htmls: list, pending: set, aliases: dict) -> None:
@@ -1784,6 +1933,16 @@ def body_image_rel(url: str, ext: str) -> str:
     return f"externals/{h}{ext}"
 
 
+def _is_size_limit_error(err: BaseException) -> bool:
+    """是不是「图片超过大小上限」这种确定性失败。
+
+    为什么不用异常类型：上限是在 `_fetch_image_once` 里 `raise RuntimeError(...)`
+    抛的，与「网络失败」同一个类型；按消息判定虽然不优雅，但比引入新异常类型
+    去改 `_fetch_image_once` 的两处 raise 更小、更不容易漏改调用方。
+    """
+    return isinstance(err, RuntimeError) and "超过大小上限" in str(err)
+
+
 def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -> tuple[bytes, str]:
     """下载图片字节；仅 GitHub 系域名带 Token（URL 已含 jwt 时不附带）。
 
@@ -1813,6 +1972,11 @@ def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -
                 continue
             raise
         except Exception as e:
+            # 「超过大小上限」是**确定性失败**：同一个 URL 再拉三次，长度还是那个长度，
+            # 重试只会白等 1s + 2s 并把重试次数耗在一个改不了的结果上。
+            # 直接上抛，由调用方记一条 [warn] 跳过该图。
+            if _is_size_limit_error(e):
+                raise
             if attempt < 2:
                 _sleep(1.0 * (attempt + 1))
                 last_err = e

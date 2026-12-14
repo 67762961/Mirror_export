@@ -261,7 +261,12 @@ python export.py --repo owner/name --full   # 强制全量
 
 **gzip 的三个解压接入点缺一不可**：`http_get` 成功路径、`http_get` **错误路径**
 （`HTTPError` 的 body 同样是 gzip 的，漏了会让错误提示变一片乱码）、`graphql_post`。
-`_gzip_decode` 解码失败**不抛**，按明文返回。失败形态有三：`gzip.BadGzipFile`
+`_gzip_decode` 解码失败时**成功路径必须抛 `GzipDecodeError`**（由重试循环接住），
+只有「拼错误详情」的路径（`http_get` / `graphql_post` 的 `except HTTPError` 内）
+允许 `strict=False` 回退成明文——那几处只取前 300 字，best-effort 是对的。
+**回退成明文在成功路径上是致命的**：得到的仍是 gzip 字节，`json.loads` /
+`decode("utf-8")` 抛的 `UnicodeDecodeError` 不被任何 `except` 覆盖。
+失败形态有三：`gzip.BadGzipFile`
 （少数代理声明 gzip 却发明文）、`EOFError`（流被截断）、`zlib.error`（deflate
 结构损坏，**不是 `OSError` 子类**）。漏掉第三种时，一次坏流会穿过 `http_get` /
 `graphql_post` 的三层 `except`：串行段直接整轮退出，`parallel_map` 段只留一行
