@@ -19,6 +19,7 @@ GitHub 只读镜像导出器
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import gzip
 import hashlib
@@ -250,6 +251,16 @@ class _RateGate:
 
     与 `_rate_limit_wait` 的分工：那个处理**服务端告知的**限流（Retry-After /
     Reset），这里处理**客户端自救**（主动控制发送速率，尽量别去撞）。
+
+    ⚠ 时间基准必须是 `time.monotonic()`，**不能**用 `time.time()`：`_next_at` 是
+    一个「未来时刻」的绝对时间戳，用墙钟的话，NTP 校时或用户手动改时间往回跳
+    1 分钟，`_next_at` 就停在「1 分钟后」，而 `delay = at - now` 一直是 60s——
+    **整个池子被冻住**（6 个 worker 全卡在 `wait()` 里，导出看着像挂了）。
+    单调钟只会前进，`_next_at` 的语义（「相对于现在多久之后」）才成立。
+    `_next_at` 初值 0.0 对单调钟同样成立（开机计时总是 > 0）。
+
+    注意 `_rate_limit_wait()` 里的 `int(time.time())` **不能**跟着改：那是拿去和
+    服务端 `X-RateLimit-Reset`（Unix epoch 秒）比大小的，换单调钟就永远对不上。
     """
 
     def __init__(self, rate: float) -> None:
@@ -260,7 +271,7 @@ class _RateGate:
     def wait(self) -> None:
         """取一个发送许可；不够就按可中断方式等待。"""
         with self._lock:
-            now = time.time()
+            now = time.monotonic()
             at = max(now, self._next_at)
             self._next_at = at + self._min_interval
             delay = at - now
@@ -278,7 +289,7 @@ class _RateGate:
         「各自退避」。
         """
         with self._lock:
-            self._next_at = max(self._next_at, time.time() + max(0.0, seconds))
+            self._next_at = max(self._next_at, time.monotonic() + max(0.0, seconds))
 
 
 _GATE = _RateGate(PARALLEL_RATE)
@@ -367,6 +378,15 @@ def parallel_map(fn, items, what: str = "", on_done=None):
             except ExportCancelled:
                 stop.set()
                 return
+            except BaseException as e:  # noqa: BLE001 - 闸门自身出错也必须让主线程知道
+                # 以前只接 ExportCancelled：闸门抛别的异常（`_sleep` 里被中断之外的
+                # 任何错误、`time.monotonic()` 被 patch 成坏值等）会让这个 worker
+                # **静默死掉**，而 `stop` 从未置位 → 主线程的死亡检测被
+                # `stop.is_set()` 挡住 → 永远等不到结果，整轮导出挂死（没有任何日志）。
+                # 这里把异常带回主线程记 warn，再继续取下一个任务（`continue`
+                # 而不是 `return`），其余 worker 还能推进。
+                finished.put((idx, None, e))
+                continue
             try:
                 finished.put((idx, fn(item), None))
             except ExportCancelled:
@@ -389,7 +409,13 @@ def parallel_map(fn, items, what: str = "", on_done=None):
                 idx, result, err = finished.get(timeout=CANCEL_SLICE)
             except queue.Empty:
                 # 没有新结果不是异常：继续查中断，别死等
-                if stop.is_set() and not any(w.is_alive() for w in workers):
+                #
+                # ⚠ **不加 `stop.is_set()` 门控**：worker 因闸门异常死掉时 stop
+                # 从未置位，加了门控就永远检测不到「全部 worker 已死」，主线程挂死。
+                # 反过来「stop 已置位但还有 worker 活着」也不需要在这里 break——
+                # `stop` 只在中止路径上置位，那时要么 `check_cancel()` 已经抛出去，
+                # 要么 worker 正在收尾，继续转圈查中断才是对的。
+                if not any(w.is_alive() for w in workers):
                     break
                 continue
             results[idx] = result
@@ -531,6 +557,15 @@ class _HttpPool:
 
 _POOL = _HttpPool()
 
+# 进程退出时归还所有空闲连接。不注册也不会崩（OS 会回收），但：
+#   1. GUI 同一进程内会连续导出多次，空闲连接攒在池子里；不显式关掉，
+#      用户的「导出完成」与端口释放之间没有确定的先后。
+#   2. `close_all()` 本来就写好了，没人调用等于死代码——这种「写了但没接上」
+#      的清理逻辑最容易被误当成已生效。
+# 放在 `_POOL` 定义之后：注册时函数已存在，且 `atexit` 是「注册即持有引用」，
+# 不依赖模块后续是否还被 import。
+atexit.register(_POOL.close_all)
+
 
 def _pooled_fetch(req, timeout: float):
     """走连接池的一次请求；异常语义与 `urllib.request.urlopen` 保持一致。
@@ -578,6 +613,16 @@ def _pooled_fetch(req, timeout: float):
             # 不在这里继续重试，交给上层 http_get 的重试循环（它有退避与计数）。
             _POOL.discard(conn)
             raise
+    except BaseException:
+        # 非白名单异常（`ssl.SSLError` / `OSError` / `TimeoutError` / 任何运行时错误）：
+        # 连接状态未知，**必须 discard 再上抛**。以前这里没有兜底，异常从 try 里
+        # 直接冒出去，`conn` 既不归还也不关闭 —— 长时间导出（几千个请求）会耗尽
+        # 本地端口，表现为「跑到一半所有请求都失败」。
+        #
+        # 与上面「读正文失败」分支同口径；`_close_quietly` 吞异常，所以对已经
+        # discard 过的旧 `conn` 再 discard 一次是幂等的（`_new_conn` 抛错时就会走到）。
+        _POOL.discard(conn)
+        raise
 
     try:
         payload = resp.read()
