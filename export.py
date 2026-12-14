@@ -1270,10 +1270,15 @@ def map_pr(item: dict, files: list | None = None, comments: list | None = None) 
         # 查看器用 `${pr.comments || 0}` 渲染，None 与 0 显示效果一致。
         "comments": item.get("comments"),
         "review_comments": item.get("review_comments"),
-        "commits": item.get("commits") or 0,
-        "changed_files": item.get("changed_files") or 0,
-        "additions": item.get("additions") or 0,
-        "deletions": item.get("deletions") or 0,
+        # 这四个统计量在 /pulls 列表端点里同样缺席（实测字段表只有
+        # additions/deletions 出现在 /pulls/{n} 单条详情里，列表项没有）。
+        # 写 `or 0` 等于「没问过就编数字」，会把所有 PR 显示成 +0 -0 0 文件。
+        # 一律写 None 表示未知，真实值由 backfill_pr_stats() 从已抓到的
+        # files[] / commits_list 回填，零额外请求。
+        "commits": item.get("commits"),
+        "changed_files": item.get("changed_files"),
+        "additions": item.get("additions"),
+        "deletions": item.get("deletions"),
         "body": item.get("body") or "",
         "html_url": item.get("html_url"),
         "head": {
@@ -1292,6 +1297,34 @@ def map_pr(item: dict, files: list | None = None, comments: list | None = None) 
         "files": files or [],
         "issue_comments": comments or [],
     }
+
+
+def backfill_pr_stats(entry: dict) -> dict:
+    """用已抓到的 files[] / commits_list 回填 PR 统计量（零额外请求）。
+
+    /pulls 列表端点不返回 additions / deletions / changed_files / commits，
+    map_pr 已把它们写成 None（未知）。但 PR 详情段本来就抓了 files[]（每个
+    文件自带 additions / deletions）和 commits_list，真实值一直在手里，只是
+    从来没写回去——查看器于是把所有 PR 显示成 +0 -0 0 文件。
+
+    · files 抓到过（files_fetched）→ 三个文件统计量按 files[] 求和/计数
+    · files 没抓到 → 保持 None（未知），不许写 0
+    · commits 用 pr_commits_fetched 标记；老包没这个键时，commits_list 非空
+      即视为已抓（旧版本从不写该标记，但确实写过 commits_list）
+
+    原地修改并返回同一个 dict：调用方既有「新抓的 entry」也有「复用的 old」，
+    两者都只需就地补齐，不需要拷贝（prev_prs 是读盘缓存、无第二处消费者）。
+    """
+    files = entry.get("files")
+    if entry.get("files_fetched") and isinstance(files, list):
+        entry["changed_files"] = len(files)
+        entry["additions"] = sum(int(f.get("additions") or 0) for f in files if isinstance(f, dict))
+        entry["deletions"] = sum(int(f.get("deletions") or 0) for f in files if isinstance(f, dict))
+    commits_list = entry.get("commits_list")
+    if entry.get("pr_commits_fetched") or commits_list:
+        if isinstance(commits_list, list):
+            entry["commits"] = len(commits_list)
+    return entry
 
 
 def map_issue(item: dict, comments: list | None = None) -> dict:
@@ -2969,7 +3002,9 @@ def export(args) -> Path:
             progress("PR 详情", i, len(raw_prs), f"#{num} {str(pr.get('title') or '')[:40]}")
         # 复用判据见 comment_reuse_ok / pr_reuse_ok（唯一实现，单测直接覆盖）
         if pr_reuse_ok(old, pr, incremental, args.skip_details):
-            prs.append(old)
+            # 复用也要回填：老包的四个统计量是 0（旧 map_pr 写死），
+            # files[] / commits_list 其实都在，就地补齐即可，不必重拉一轮。
+            prs.append(backfill_pr_stats(old))
             n_pr_reuse += 1
             continue
         files = []
@@ -3018,6 +3053,10 @@ def export(args) -> Path:
         entry["commits_list"] = pr_commits
         # 成功标记：与 files 内容解耦，保证「抓到空结果」与「没抓到」可区分
         entry["files_fetched"] = files_fetched
+        # PR 提交条数的成功标记：与 files_fetched 同口径，用来区分
+        # 「PR 真没有提交」与「没抓过」。老包没有这个键，backfill_pr_stats
+        # 会退化成看 commits_list 是否非空。
+        entry["pr_commits_fetched"] = bool(not args.skip_details and pr_commits)
         # PR 评论**必须用独立键**，不能沿用 comments_fetched：
         # 旧实现那个恒假闸门给所有 PR 写过假的 comments_fetched=true，
         # 键名相同就永远命中复用、永远不重抓。换键后旧包等价于「从来没有标记」，
@@ -3029,6 +3068,8 @@ def export(args) -> Path:
         # 此时写 len() 反而会把真实条数改小。
         if pr_comments_fetched and len(comments) < 200:
             entry["comments"] = len(comments)
+        # 统计量回填必须排在 commits_list 落定之后，否则拿不到提交条数
+        backfill_pr_stats(entry)
         prs.append(entry)
     prs.sort(key=lambda p: (p.get("number") or 0), reverse=True)
     log(f"  PRs: {len(prs)}（详情新拉 {n_pr_fetch}, 缓存复用 {n_pr_reuse}）")
