@@ -3178,6 +3178,9 @@ def export(args) -> Path:
         # 此时写 len() 反而会把真实条数改小。
         if pr_comments_fetched and len(comments) < 200:
             entry["comments"] = len(comments)
+        # 截断与「条数已知」是两件事：正好 200 条时条数写不进去（怕写小），
+        # 但用户至少该知道「这个 PR 的对话被截断了」。查看器据此显示 200+。
+        entry["comments_truncated"] = bool(pr_comments_fetched and len(comments) >= 200)
         # 统计量回填必须排在 commits_list 落定之后，否则拿不到提交条数
         backfill_pr_stats(entry)
         prs.append(entry)
@@ -3277,6 +3280,11 @@ def export(args) -> Path:
             comments_fetched = True
         entry_issue = map_issue(item, comments)
         entry_issue["comments_fetched"] = comments_fetched
+        # Issue 侧能拿到上游给的评论总数，判据比 PR 侧精确：
+        # 总数 > 本地抓到的条数就是被 200 上限截断了。
+        entry_issue["comments_truncated"] = bool(
+            comments_fetched and (item.get("comments") or 0) > len(comments)
+        )
         issues.append(entry_issue)
         # 继承缓存里的 closed_by_pr（避免每次重查 timeline）
         if incremental and old and "closed_by_pr" in old:

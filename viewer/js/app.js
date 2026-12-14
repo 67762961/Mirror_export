@@ -1283,7 +1283,7 @@
             <span class="pill ${issue.state === "open" ? "pill-green" : "pill-red"}">${issueStateText(issue)}</span>
             <span>${esc((issue.user && issue.user.login) || "unknown")}</span>
             <span>更新于 ${esc(fmtDate(issue.updated_at))}</span>
-            <span>${issue.comments || 0} 评论</span>
+            <span>${issue.comments_truncated ? "200+" : (issue.comments || 0)} 评论</span>
             ${labelHtml(issue.labels)}
           </div>
         </div>
@@ -1708,7 +1708,7 @@
           <div class="detail-meta">
             <span class="pill ${pr.merged ? "pill-purple" : pr.state === "open" ? "pill-green" : "pill-red"}">${prStateText(pr)}</span>
             <span>${esc((pr.user && pr.user.login) || "")} 于 ${esc(fmtDate(pr.created_at))} 创建</span>
-            · <span>${pr.comments || 0} 条对话</span>
+            · <span>${pr.comments_truncated ? "200+" : (pr.comments || 0)} 条对话</span>
             · <span>${files.length} 个变更文件</span>
             · <span class="stat-add">+${pr.additions || 0}</span> <span class="stat-del">-${pr.deletions || 0}</span>
           </div>
