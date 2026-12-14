@@ -163,6 +163,37 @@ class PrStatsBackfillTest(unittest.TestCase):
         self.assertEqual(entry["commits"], 1)
 
 
+class PrTruncationFlagsTest(unittest.TestCase):
+    """PR 详情三处 paginate 撞上限时必须留痕（下界不能被当成精确值）。"""
+
+    def _pages(self, n, truncated):
+        return ex.Paginated([{} for _ in range(n)], truncated=truncated)
+
+    def test_all_three_flags_from_paginated(self):
+        f = ex.pr_truncation_flags(True, self._pages(300, True), True,
+                                   self._pages(200, True), self._pages(100, True))
+        self.assertEqual(f, {"files_truncated": True, "commits_truncated": True,
+                             "comments_truncated": True})
+
+    def test_exact_limit_without_more_is_not_truncated(self):
+        """上游正好 200 条且没有下一页 → 不许报「200+」（把知道说成不知道）。"""
+        f = ex.pr_truncation_flags(True, self._pages(300, False), True,
+                                   self._pages(200, False), self._pages(100, False))
+        self.assertEqual(f, {"files_truncated": False, "commits_truncated": False,
+                             "comments_truncated": False})
+
+    def test_not_fetched_is_not_truncated(self):
+        """没抓过是「未知」，不是「截断」——标记不能替代成功标记。"""
+        f = ex.pr_truncation_flags(False, None, False, None, None)
+        self.assertEqual(f, {"files_truncated": False, "commits_truncated": False,
+                             "comments_truncated": False})
+
+    def test_plain_list_source_is_tolerated(self):
+        """抓取失败时传进来的是 None，不能抛异常。"""
+        f = ex.pr_truncation_flags(True, [1, 2], True, [1], [1])
+        self.assertFalse(any(f.values()))
+
+
 class HasDiffTwoStatesTest(unittest.TestCase):
     """P0-5：has_diff 只表示「真抓到过 diff」，不表示「有 files 键」。"""
 

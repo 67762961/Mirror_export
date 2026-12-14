@@ -1264,7 +1264,7 @@
             <span>${esc((pr.user && pr.user.login) || "unknown")}</span>
             <span>更新于 ${esc(fmtDate(pr.updated_at))}</span>
             <span class="mono">${esc(pr.base && pr.base.ref)} ← ${esc(pr.head && pr.head.ref)}</span>
-            ${pr.changed_files ? `<span>${pr.changed_files} 文件</span>` : ""}
+            ${pr.changed_files ? `<span>${pr.changed_files}${pr.files_truncated ? "+" : ""} 文件</span>` : ""}
             <span class="stat-add">+${pr.additions || 0}</span>
             <span class="stat-del">-${pr.deletions || 0}</span>
             ${labelHtml(pr.labels)}
@@ -1709,7 +1709,7 @@
             <span class="pill ${pr.merged ? "pill-purple" : pr.state === "open" ? "pill-green" : "pill-red"}">${prStateText(pr)}</span>
             <span>${esc((pr.user && pr.user.login) || "")} 于 ${esc(fmtDate(pr.created_at))} 创建</span>
             · <span>${pr.comments_truncated ? "200+" : (pr.comments || 0)} 条对话</span>
-            · <span>${files.length} 个变更文件</span>
+            · <span>${files.length}${pr.files_truncated ? "+" : ""} 个变更文件</span>
             · <span class="stat-add">+${pr.additions || 0}</span> <span class="stat-del">-${pr.deletions || 0}</span>
           </div>
         </div>

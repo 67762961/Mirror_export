@@ -1354,6 +1354,29 @@ def map_pr(item: dict, files: list | None = None, comments: list | None = None) 
     }
 
 
+def pr_truncation_flags(files_fetched: bool, raw_files, comments_fetched: bool,
+                        raw_comments, raw_commits) -> dict:
+    """由 ``paginate`` 的返回值推导 PR 详情的三个截断标记（唯一实现）。
+
+    **判据只认 ``Paginated.truncated``，禁止用 ``len(x) >= 上限`` 重算**：
+    上游条目数正好等于上限且没有下一页时，长度比较会假阳性——把「已经知道
+    全了」说成「被截断了」，与本 PR 同一条纪律的反向违反。
+
+    三个标记的含义都是「本地拿到的是下界」：
+    · ``files_truncated``：撞 300 条上限，``changed_files`` / ``additions`` /
+      ``deletions`` 由 ``backfill_pr_stats`` 求和，同样是下界；
+    · ``commits_truncated``：撞 100 条上限，``commits`` 只是下界；
+    · ``comments_truncated``：撞 200 条上限，查看器显示 ``200+``。
+
+    没抓过（``*_fetched`` 为假）时一律 False：那时不是「截断」，是「未知」。
+    """
+    return {
+        "files_truncated": bool(files_fetched and getattr(raw_files, "truncated", False)),
+        "commits_truncated": bool(getattr(raw_commits, "truncated", False)),
+        "comments_truncated": bool(comments_fetched and getattr(raw_comments, "truncated", False)),
+    }
+
+
 def backfill_pr_stats(entry: dict) -> dict:
     """用已抓到的 files[] / commits_list 回填 PR 统计量（零额外请求）。
 
@@ -3168,6 +3191,11 @@ def export(args) -> Path:
         pr_commits = []
         files_fetched = False
         pr_comments_fetched = False
+        # 三处 paginate 的原始返回值：截断事实只能从 Paginated 标记读，
+        # 统一交给 pr_truncation_flags() 推导（唯一实现，单测直接覆盖）
+        raw_files = None
+        raw_pc = None
+        raw_c = None
         if not args.skip_details:
             try:
                 raw_files = paginate(f"{API}/repos/{repo}/pulls/{num}/files", token, 300, f"pr#{num} files")
@@ -3222,14 +3250,17 @@ def export(args) -> Path:
         # 本轮必然重抓一次，自愈。检查侧也只认这个新键（见 fullcheck.py）。
         entry["pr_comments_fetched"] = pr_comments_fetched
         entry.pop("comments_fetched", None)   # 顺手清掉旧键，避免两个键并存误导后人
+        # 三处截断标记：唯一实现在 pr_truncation_flags()（判据只认 paginate
+        # 的 Paginated.truncated，禁止按 len() >= 上限 重算，那会假阳性）。
+        entry.update(pr_truncation_flags(
+            files_fetched, raw_files, pr_comments_fetched, raw_c, raw_pc))
         # 列表接口没有 comments 字段，以实际抓取结果为准回写。
-        # 只有「抓全了」才写：paginate 上限 200，正好 200 说明被截断，
-        # 此时写 len() 反而会把真实条数改小。
-        if pr_comments_fetched and len(comments) < 200:
+        # 只有「抓全了」才写：被截断时写 len() 反而会把真实条数改小。
+        if pr_comments_fetched and not entry["comments_truncated"]:
             entry["comments"] = len(comments)
-        # 截断与「条数已知」是两件事：正好 200 条时条数写不进去（怕写小），
+        # 截断与「条数已知」是两件事：被截断时条数写不进去（怕写小），
         # 但用户至少该知道「这个 PR 的对话被截断了」。查看器据此显示 200+。
-        entry["comments_truncated"] = bool(pr_comments_fetched and len(comments) >= 200)
+        # 判据见 pr_truncation_flags()：只认 paginate 的 truncated，不按 len() 重算。
         # 统计量回填必须排在 commits_list 落定之后，否则拿不到提交条数
         backfill_pr_stats(entry)
         prs.append(entry)
