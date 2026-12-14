@@ -2900,20 +2900,30 @@ def export(args) -> Path:
     # 甚至 base == head 自比（total_commits=0、无文件差异）。这里改为按 tag_name 定位。
     tag_names = [t.get("name") for t in tags if t.get("name")]
     tag_pos = {name: idx for idx, name in enumerate(tag_names)}
+    # tag 名 → 它当前指向的 commit sha。用于判断「tag 被移动过没有」：
+    # 强制推送会把 tag 指到别的提交，此时 published_at 一个字都不变，
+    # 旧判据会一直复用那份早已过期的 compare（版本对比永远显示旧差异）。
+    tag_sha = {t.get("name"): t.get("sha") for t in tags if t.get("name")}
     for i, rel in enumerate(releases):
         check_cancel()
         tag = rel.get("tag_name")
         old = prev_releases.get(tag)
+        cur_head_sha = tag_sha.get(tag)
         # 从 body 里抽 #123 关联 PR。这一步只依赖 body（每轮都会重新拉到），
         # 与 compare 的缓存命中无关，因此必须放在复用判断之前无条件执行：
         # 否则命中缓存时 related_pr_nums 缺失，回填段会把 related_prs 覆盖成 []。
         body = rel.get("body") or ""
         rel["related_pr_nums"] = sorted({int(x) for x in re.findall(r"#(\d+)", body)})
+        old_cmp = (old or {}).get("compare") or {}
         if (
             incremental
             and old
             and old.get("compare") is not None
             and old.get("published_at") == rel.get("published_at")
+            # head_sha 对不上说明 tag 移动过，必须重拉；老包没有该字段时
+            # （None）同样重拉一轮——一次性的代价，换来之后判据可靠。
+            and cur_head_sha is not None
+            and old_cmp.get("head_sha") == cur_head_sha
         ):
             rel["compare"] = old["compare"]
             progress("Release 对比", i + 1, len(releases), f"{tag}（缓存）")
@@ -2927,7 +2937,8 @@ def export(args) -> Path:
             base = tag_names[i + 1] if i + 1 < len(tag_names) else None
         if base == tag:
             base = None   # 防御：绝不与自身对比
-        compare = {"base": base, "head": tag, "commits": [], "files": [], "total_commits": 0, "truncated": False}
+        compare = {"base": base, "head": tag, "head_sha": cur_head_sha,
+                   "commits": [], "files": [], "total_commits": 0, "truncated": False}
         if base and not args.skip_details:
             try:
                 cmp_url = f"{API}/repos/{repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(tag)}"
