@@ -196,5 +196,68 @@ class HintTest(unittest.TestCase):
         self.assertTrue(ex._transport_hint(OSError("weird")))
 
 
+class ErrorBodyReadTest(unittest.TestCase):
+    """`HTTPError.read()` 自己的断流不许从 except 块里逃出去。
+
+    以前 `http_get` 在 `except HTTPError` 里直接 `e.read()`：`err.read()` 抛的
+    `IncompleteRead` 是 `HTTPException` 子类，**既不是 `HTTPError` 也不是
+    `URLError` / `OSError`**，而我们就在它自己的 except 块里，没有任何外层分支
+    接得住 —— 一次「先发头、body 没吐完」就把整轮导出打死。
+    """
+
+    def setUp(self):
+        self._patch_sleep = ex._sleep
+        ex._sleep = lambda *_a, **_k: None
+        self.addCleanup(setattr, ex, "_sleep", self._patch_sleep)
+
+    def _raise_http_error(self, code, body_exc):
+        """构造一个 read() 会抛 body_exc 的 HTTPError，并让 _fetch_once 抛它。"""
+        class _BrokenBody:
+            def read(self):
+                raise body_exc
+
+        def raise_err(req, timeout=None):
+            raise urllib.error.HTTPError(
+                "https://api.github.com/x", code, "Boom", {}, _BrokenBody())
+        saved = ex._fetch_once
+        ex._fetch_once = raise_err
+        self.addCleanup(setattr, ex, "_fetch_once", saved)
+
+    def test_fatal_code_body_read_failure_degrades_to_plain_message(self):
+        """404 的正文读不出来 → 仍给「HTTP 404 + 资源不存在」提示，而不是崩。"""
+        self._raise_http_error(404, http.client.IncompleteRead(b"x" * 10, 5))
+        with self.assertRaises(RuntimeError) as ctx:
+            ex.http_get("https://api.github.com/x", "t")
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 404", msg)
+        self.assertIn("资源不存在", msg)
+        # 正文为空时不该拖一串异常符号进去
+        self.assertNotIn("IncompleteRead", msg)
+
+    def test_rate_limit_probe_read_failure_falls_back_to_wait(self):
+        """403 探测正文读失败 → 不误判成「权限不足」，按限流等待后继续。
+
+        关键点：`_looks_like_rate_limit("")` 为假。若读失败时返回 `b""` 却又
+        让流程落到「不是限流 → 立刻 raise」，那么一次断流会被报成
+        「HTTP 403 权限不足」，用户照着提示去查 Token，永远查不出问题。
+        """
+        self._raise_http_error(403, http.client.IncompleteRead(b"x" * 10, 5))
+        with self.assertRaises(RuntimeError) as ctx:
+            ex.http_get("https://api.github.com/x", "t")
+        # 探测失败仍走「无时间头 → 等 60s」分支，重试耗尽后是限流口径的报错
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 403", msg)
+        self.assertNotIn("IncompleteRead", msg)
+
+    def test_graphql_body_read_failure_does_not_escape(self):
+        """`graphql_post` 的错误路径同样收口（同一个坑，两个入口）。"""
+        self._raise_http_error(404, http.client.IncompleteRead(b"x" * 10, 5))
+        with self.assertRaises(RuntimeError) as ctx:
+            ex.graphql_post("query { x }", "t")
+        msg = str(ctx.exception)
+        self.assertIn("GraphQL", msg)
+        self.assertNotIn("IncompleteRead", msg)
+
+
 if __name__ == "__main__":
     unittest.main()
