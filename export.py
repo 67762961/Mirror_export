@@ -1493,25 +1493,39 @@ def load_previous_export(out: Path) -> dict:
 
 
 def load_asset_index(out: Path) -> dict:
-    """assets/.index.json: path -> blob sha"""
+    """assets/.index.json: path -> blob sha
+
+    读失败不抛（索引坏了不该让整轮导出失败），但**必须留痕**：旧实现静默
+    返回 {}，用户看到的是「图片全部重下」而日志里一个字都没有，无从判断
+    是索引坏了还是仓库换了。
+    """
     p = out / "assets" / ".index.json"
     try:
         if p.exists():
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
-    except Exception:
-        pass
+            log(f"  [warn] 资产索引格式异常（不是对象），本轮按空索引处理: {p}")
+    except Exception as e:
+        log(f"  [warn] 资产索引读取失败，本轮按空索引处理: {e}")
     return {}
 
 
-def save_asset_index(out: Path, index: dict) -> None:
+def save_asset_index(out: Path, index: dict) -> bool:
+    """写 assets/.index.json，成功返回 True。
+
+    写失败必须如实返回 False：索引写不进去，下一轮会把所有图片重下一遍，
+    多花几百次请求。调用方不因此改变导出流程（图片已经落盘，包是完整的），
+    但要能在日志里看到原因。
+    """
     try:
         p = out / "assets" / ".index.json"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(index, ensure_ascii=False, indent=0), encoding="utf-8")
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        log(f"  [warn] 资产索引写盘失败（下轮将重下图片）: {e}")
+        return False
 
 
 def download_repo_images(
