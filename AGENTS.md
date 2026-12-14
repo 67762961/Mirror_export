@@ -62,6 +62,7 @@
 - `gui_core.normalize_profile` 对**每个字段**都要类型防御（含 `name` 用 `str()` 兜底）：`load_cache` 的 `except` 会把整个缓存文件隔离成 `.bad`，一个脏字段就足以让用户看到「0 个组合」且不知原因。
 - 「清除缓存」等提示语承诺清空的范围，实现必须一致（清完后调 `_apply_profile(dict(DEFAULT_PROFILE, name=""))` 让控件真正归位），否则界面留着旧值、用户点导出会拿残留参数跑一次。
 - 增量导出是默认行为：Commit 按 sha 无限累积、PR/Issue 按 `updated_at` 判断是否复用详情、文件内容与图片按 blob sha 判断变化；改增量逻辑时不得静默丢弃历史缓存。**「失败 ≠ 空结果」是硬约束**：抓取失败或超出预算的条目**不得**写成确定的空结果（commit 不带 `files` 键；PR/Issue 不带 `files_fetched` / `comments_fetched` 标记），否则一次网络抖动或一次 `--skip-details` 会被永久固化成「已完成」。commit diff 的待补清单由 `plan_commit_diffs()` 统一算（窗口优先、历史用剩余预算），失败/超预算的缓存条目会在后续轮次自动重试，调大 `--max-commit-diffs` 可补回；从未导出过的更老提交仍受 `--max-commits` 窗口限制。新增可增量复用的字段时，必须同时提供「已确认抓到」的成功标记。
+- **分页截断必须按事实留痕**：`paginate()` 只在「凑够 `max_items` 被迫停下」时置 `truncated`，自然到底（空批 / 本页不满 / 保护上限）不算；`capped`（撞 10000 条硬上限）单独记。PR 详情的 files / commits / comments 三处分页**各自判、各自写** `files_truncated` / `commits_truncated` / `comments_truncated`，不许一项有缺就把另两项的正向结论拉成「不完整」；`comments` 条数只在未截断时才用 `len()` 回写。release compare 复用走 `release_compare_reuse_ok()`，本轮拿不到 tag sha（`--max-tags` 窗口外）时**允许复用**——把「不知道」判成「变了」会让窗口外的 release 每轮白拉一次。详见 ARCHITECTURE.md「增量导出机制」。
 - 请求失败不得被当成空数据写出：`/branches` 等列表请求失败时**沿用上一轮快照**（分支是快照语义，清空会连带摧毁缓存），并在 `meta.file_stats.branches_stale` 标注本轮未刷新。
 - 跨轮派生字段不得依赖缓存命中分支：`related_pr_nums` 这类「只由本轮已拿到的数据派生」的字段，必须在复用判断**之前**无条件计算，否则命中缓存时会缺失该字段、后续回填段把 `related_prs` 覆盖成空值，静默丢数据。改 Release 对比段时注意这条。
 - `meta.image_map` 必须**跨轮合并**（新结果优先，并剔除目标文件已不存在的悬空项），不得整块覆盖：第二轮带 `--no-assets`、或本轮图片 URL 集合为空时，`assets/externals` 里已下载的图片仍要被查看器正确引用，否则正文图全部裂图。`--full` 全量导出不继承旧映射。

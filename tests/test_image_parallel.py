@@ -209,6 +209,33 @@ class IndexOnCancelTest(_Base):
         self.assertIn("img/a.png", idx, "中断不应抹掉上一轮已下的记录")
 
 
+class IndexSaveFailureCountedTest(_Base):
+    """索引写盘失败必须被计数，不能只在日志里留一行 [warn]。"""
+
+    def setUp(self):
+        super().setUp()
+        ex._INDEX_SAVE_FAILED["n"] = 0
+        self._orig_save = ex.save_asset_index
+        ex.save_asset_index = lambda out, index: False
+
+    def _restore(self):
+        ex.save_asset_index = self._orig_save
+        ex._INDEX_SAVE_FAILED["n"] = 0
+        super()._restore()
+
+    def test_repo_images_failure_counted(self):
+        ex.http_get = lambda url, token, accept=None: (b"\x89PNG\r\n\x1a\n", {})
+        ex.download_repo_images("o/r", "t", [_blob("img/a.png", sha="a")],
+                                self.out, stage="")
+        self.assertEqual(ex._INDEX_SAVE_FAILED["n"], 1)
+
+    def test_body_images_failure_counted(self):
+        ex.http_get = lambda url, token, accept=None: (b"\x89PNG\r\n\x1a\n", {})
+        ex.download_body_images(["https://e.com/a.png"], "t", self.out, "o/r", [],
+                                stage="")
+        self.assertEqual(ex._INDEX_SAVE_FAILED["n"], 1)
+
+
 class ProgressDenominatorTest(_Base):
     """进度分子必须是「已处理条数」，含命中复用与失败。"""
 

@@ -841,10 +841,10 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 
 | 文件 | 顶层类型 | 核心字段 |
 |------|----------|----------|
-| `meta.js` | object | `repo`、`default_branch`、`exported_at`、`incremental`、`limits`、`options`、`file_stats`、`image_map` |
-| `prs.js` | array | `number`、`title`、`state`、`merged`、`comments`、`files[]`、`issue_comments[]`、`commits_list[]`、`pr_comments_fetched` |
-| `issues.js` | array | `number`、`title`、`state`、`issue_comments[]`、`closed_by_pr` |
-| `commits.js` | array | `sha`、`message`、`files[]`、`stats`、`has_diff`、`parents[]` |
+| `meta.js` | object | `repo`、`default_branch`、`exported_at`、`incremental`、`limits`、`options`、`file_stats`、`image_map`、`paginate_truncated`、`paginate_capped` |
+| `prs.js` | array | `number`、`title`、`state`、`merged`、`comments`、`files[]`、`issue_comments[]`、`commits_list[]`、`pr_comments_fetched`、`pr_commits_fetched`、`files_truncated`、`commits_truncated`、`comments_truncated` |
+| `issues.js` | array | `number`、`title`、`state`、`issue_comments[]`、`closed_by_pr`、`comments_truncated` |
+| `commits.js` | array | `sha`、`message`、`files[]`（**可选**：键存在 = 已确认结果，键不存在 = 没抓过）、`stats`、`has_diff`、`parents[]` |
 | `tags.js` | array | `name`、`sha` |
 | `releases.js` | array | `tag_name`、`body`、`compare`、`related_prs[]` |
 | `files.js` | object | `tree[]`（path/type/size/sha）、`contents{path→text}`、`truncated` |
@@ -872,14 +872,14 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 |------|----------|------|
 | Commit 列表 | sha | 本轮窗口外的历史 commit 全部保留（无限累积） |
 | Commit diff | `has_diff` 或 `files` 非空 | 不重复拉 `/commits/{sha}`；**失败/超预算的条目不带 `files` 键**，下轮会重试；**窗口外仍缺 diff 的历史条目也参与本轮预算**（窗口优先，历史按新→旧取剩余额度） |
-| PR 详情 | `updated_at` 相同、`files_fetched`（旧包退化为 `files` 非空）**且** `pr_comments_fetched`（或 `issue_comments` 非空） | 整条复用；失败产生的空 `files` 不再被当成已完成 |
+| PR 详情 | `updated_at` 相同、`pr_files_done()`（`files_fetched`，旧包退化为 `files` 非空）**且** `pr_commits_done()`（`pr_commits_fetched`，旧包退化为 `commits_list` 非空）**且** `pr_comments_fetched`（或 `issue_comments` 非空） | 整条复用；失败产生的空 `files` / 空 `commits_list` 不再被当成已完成 |
 | Issue 详情 | `updated_at` 相同且 `comments_fetched`（旧包退化为 `issue_comments` 非空） | 整条复用 |
 | PR 评论 | `updated_at` 相同且 `pr_comments_fetched`（或 `issue_comments` 非空） | 与 PR 详情同一判断，见下表「两个键不能合并」 |
 | Issue closed_by | 缓存中已有 `closed_by_pr` 字段（含 null） | 不再查 timeline |
 | 文件正文 | path 的 blob sha 未变 | 复用 `contents` |
 | 图片（树内） | `assets/.index.json` 中 path/sha 一致且文件存在 | 跳过下载 |
 | 正文外链图片 | `.index.json` 中 `ext:<url>` 对应文件存在 | 跳过下载，仍写入 `image_map` |
-| Release compare | `published_at` 未变且已有 `compare` | 整块复用 |
+| Release compare | `published_at` 未变、已有 `compare`，且 `head_sha` 判据两边信息量对等（见下） | 整块复用 |
 | Release 关联 PR | `body` 每轮重新解析（与 compare 是否命中缓存无关） | `related_pr_nums` → 回填 `related_prs`；命中缓存时也不得缺失 |
 | 分支条目 | `sha` 未变、已有 `compare` 与 `head`、且 `default_branch` 未变 | 整条复用（0 次 API） |
 | 分支列表 | 本轮 `/branches` 请求失败 | **沿用上一轮快照**并在 `meta.file_stats.branches_stale` 标注，不清空 |
@@ -890,6 +890,13 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 > `--skip-details` 永久固化成「已完成」。
 > 因此 commit diff 用「`files` 键是否存在」、PR/Issue 用显式 `files_fetched` /
 > `comments_fetched` 标记来表达「已确认」，失败条目一律不带这些成功标记。
+>
+> **Release compare 的 head_sha 判据（`release_compare_reuse_ok()`）**：比较的是
+> 「上轮记录的 `compare.head_sha`」与「本轮 tag 指向的 sha」，但两边信息量常常不对等
+> ——`--max-tags` 窗口外的 release 本轮根本不去解析 tag，拿不到 `cur_head_sha`。
+> 口径：① 本轮无 sha（窗口外）→ **允许复用**（否则窗口外的 release 每轮都重拉一次
+> compare，纯浪费配额）；② 本轮有 sha、上轮没有 → 重拉一次补齐；③ 两边都有 → 必须相等。
+> 旧实现在 ① 上判成不匹配，等于把「不知道」说成「变了」。
 >
 > **窗口外的历史条目不再漏补**：待补清单 = 本轮窗口内缺 diff 的 + 缓存里仍缺 diff
 > 的历史条目，按「窗口（新→旧）优先，历史（新→旧）拿剩余」分配预算，全部经
@@ -914,6 +921,28 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 > `pr_reuse_ok` / `issue_reuse_ok`。它曾经内联在 `export()` 的循环体里，
 > 想测就得跑整轮联网导出，于是长期零测试覆盖——那正是上述缺陷能潜伏数月的直接原因。
 > 新增可复用字段时，请沿用这个形状：**纯函数 + 单测**，不要写回循环体。
+>
+> **PR 详情的三处分页各自留痕**：`/pulls/{n}/files`、`/issues/{n}/comments`、
+> `/pulls/{n}/commits` 都走 `paginate()`，各自可能撞上 `--max-*` 上限。三者
+> **必须各自判、各自写**，不许一项有缺就把另两项的正向结论也拉成「不完整」：
+>
+> | 字段 | 由谁写 | 查看器怎么用 |
+> |---|---|---|
+> | `files_truncated` | `pr_truncation_flags()` | `N+ 文件`（`+` = 至少这么多） |
+> | `commits_truncated` | 同上 | `N+ 个提交` |
+> | `comments_truncated` | 同上 | 评论数后缀 |
+>
+> `comments` 的条数**只在未截断时**才用 `len(comments)` 回写（`pr_comments_fetched and
+> not entry["comments_truncated"]`），否则列表项自带的 `comments` 计数会被截断后的
+> 条数覆盖成偏小值。判据只看 `Paginated.truncated`，不看 `len(items) >= max_items`
+> ——后者在「上游正好这么多条」时会假阳性。
+>
+> **`paginate()` 的 `truncated` 按事实判定**：循环里用 `ended_naturally` 记录「是因为
+> 没有更多数据才退出」（空批 / 非 list / 本页不满 100 条 / 撞到 10000 条保护上限），
+> 只有「凑够 `max_items` 被迫停下」才算截断；满页退出时信息不足，保守标截断。
+> `capped` 单独表示「撞到 10000 条保护上限」，与 `--max-*` 无关（无限模式下也会发生），
+> 与 `paginate_truncated` 一起登记进 `meta`——以前只打一行 `[warn]`，事后无法判断
+> 这个包是否被硬截断过。
 >
 > **不再接受「上游计数为 0」作为免标记理由**：那会让老包里的无评论条目永远
 > 命中复用捷径、永远补不上标记，与全量检查形成死循环（检查侧认标记，导出侧不写）。

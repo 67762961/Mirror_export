@@ -146,10 +146,14 @@ class RoundTripTest(unittest.TestCase):
         # 否则新一轮首帧会被上一轮的 100 顶住
         ex.set_stage_table("export")
         _run_table(ex.STAGES)
+        # 索引写盘失败计数同样是单轮状态：上一轮失败过，不能记到下一轮的
+        # meta.file_stats 上（GUI 同一进程内会连续导出多次）
+        ex._INDEX_SAVE_FAILED["n"] = 3
         ex.set_stage_table("check")
         self.assertEqual(ex._LAST_OVERALL["value"], 0)
         self.assertEqual(ex._SEEN_STAGES, set())
         self.assertEqual(ex._STAGE_DECLARED["max_idx"], 0)
+        self.assertEqual(ex._INDEX_SAVE_FAILED["n"], 0)
 
 
 if __name__ == "__main__":

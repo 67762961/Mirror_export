@@ -60,6 +60,11 @@ CANCEL_SLICE = 0.2
 # release compare 单轮最多保留多少条 commit（与分支 compare 的裁剪口径保持独立可调）
 RELEASE_COMPARE_MAX_COMMITS = 100
 
+# release compare 单轮最多保留多少个变更文件。切片与「是否截断」必须用同一个
+# 常量：两处各写一个字面量 200 时，改了切片忘了判据，就会出现「显示 200 条
+# 却说不 truncated」或反过来的静默不一致。
+RELEASE_COMPARE_MAX_FILES = 200
+
 BINARY_EXT = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tif", ".tiff",
     ".pdf", ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz",
@@ -871,6 +876,11 @@ _STAGE_DECLARED = {"max_idx": 0}
 _SEEN_STAGES: set = set()
 # 单调保护：全局百分比只增不减，阶段切换时不会倒退
 _LAST_OVERALL = {"value": 0}
+# 本轮资产索引写盘失败次数。`save_asset_index()` 内部已经打过 [warn]，
+# 但那条日志滚过去就没了；调用点（两个 finally）拿不到 meta，所以在模块级
+# 计数，由 export() 收尾时写进 file_stats。索引写不进去意味着下一轮要重下
+# 全部图片（几百次请求），这个代价必须能在报告里查到，而不是只留在日志里。
+_INDEX_SAVE_FAILED = {"n": 0}
 
 
 def _mark_stage(stage: str) -> None:
@@ -895,6 +905,7 @@ def reset_progress() -> None:
     _SEEN_STAGES.clear()
     _STAGE_DECLARED["max_idx"] = 0
     _LAST_OVERALL["value"] = 0
+    _INDEX_SAVE_FAILED["n"] = 0
 
 
 def progress(stage: str, done: int, total: int, note: str = "") -> None:
@@ -1690,7 +1701,8 @@ def download_repo_images(
             parallel_map(_fetch_image, todo, what="图片资源", on_done=_on_image)
     finally:
         # 被中断时也要落盘：已下载的图下一轮才能命中复用，否则全部重下
-        save_asset_index(out, index)
+        if not save_asset_index(out, index):
+            _INDEX_SAVE_FAILED["n"] += 1
     log(f"  图片资源: 新下 {n_new}, 复用 {n_skip}")
     return n_new, n_skip
 
@@ -2311,7 +2323,8 @@ def download_body_images(
 
     finally:
         # 被中断时也要落盘：已下载的正文图下一轮才能命中复用
-        save_asset_index(out, index)
+        if not save_asset_index(out, index):
+            _INDEX_SAVE_FAILED["n"] += 1
     log(f"  正文图片: 新下 {n_new}, 复用 {n_skip}, 失败/跳过 {n_fail}, 映射 {len(image_map)}")
     return image_map, n_new, n_skip, n_fail
 
@@ -3105,8 +3118,8 @@ def export(args) -> Path:
                 # 而 total_commits 明明写着 400，两处数字打架又都不解释。
                 compare["truncated"] = len(c_commits) > RELEASE_COMPARE_MAX_COMMITS
                 raw_files = raw_cmp.get("files") or []
-                compare["files"] = [map_file(f) for f in raw_files[:200]]
-                compare["files_truncated"] = len(raw_files) > 200
+                compare["files"] = [map_file(f) for f in raw_files[:RELEASE_COMPARE_MAX_FILES]]
+                compare["files_truncated"] = len(raw_files) > RELEASE_COMPARE_MAX_FILES
                 compare["ahead_by"] = raw_cmp.get("ahead_by")
                 compare["behind_by"] = raw_cmp.get("behind_by")
                 compare["status"] = raw_cmp.get("status")
@@ -3783,6 +3796,10 @@ def export(args) -> Path:
             None,
             out,
         )
+
+    # 资产索引写盘失败次数（0 = 正常）。非 0 表示下一轮会把已下的图重下一遍，
+    # 代价是几百次请求；日志里只有一行 [warn]，不落到 meta 就查不到。
+    meta["file_stats"]["index_save_failed"] = _INDEX_SAVE_FAILED["n"]
 
     # --- branches（清单 + 头部提交摘要 + 与默认分支的对比） ---
     # 只读镜像语义：分支列表是「快照」，上游删掉的分支本包不再保留（与 commit 的无限累积相反）。
