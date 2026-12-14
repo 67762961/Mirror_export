@@ -9,7 +9,12 @@
    漏了会让错误提示变成一片乱码，用户完全看不懂发生了什么。
 4. **图片下载不能加这个头**：`_fetch_image_once` 按 `Content-Length`
    判断是否超过 max_bytes，而压缩后的长度与解压后不是一回事。
-5. 解码失败不能抛：少数代理会声明 gzip 却发明文，按明文处理比打死整轮导出好。
+5. **成功路径解码失败必须抛 `GzipDecodeError`**，让重试循环接手；只有「拼错误
+   详情」的路径允许 `strict=False` 回退成明文（那几处只取前 300 字，best-effort
+   是对的）。回退成「仍是 gzip 的字节」只是把崩溃点推到 `UnicodeDecodeError`，
+   而那个类型没有被任何 except 覆盖，串行调用点会直接「导出失败」退出。
+6. **`Content-Encoding` 允许逗号列表**（代理常加 `, identity`）：只认精确等于
+   `"gzip"` 会让 `gzip, br` 静默不解压。
 
 全部离线，不联网。
 """
@@ -138,24 +143,47 @@ class GzipDecodeTest(unittest.TestCase):
         raw = gzip.compress(b"x")
         self.assertEqual(ex._gzip_decode(raw, {"content-encoding": "GZIP"}), b"x")
 
-    def test_broken_stream_falls_back_to_raw(self):
-        """声明 gzip 却发明文：不能抛，按明文返回。"""
-        body = b'{"a": 1}'
-        self.assertEqual(ex._gzip_decode(body, {"Content-Encoding": "gzip"}), body)
+    def test_multi_value_header_is_decoded(self):
+        """`gzip, identity` 这类逗号列表必须解压（旧实现精确匹配会静默跳过）。"""
+        raw = gzip.compress(b'{"a": 1}')
+        self.assertEqual(
+            ex._gzip_decode(raw, {"Content-Encoding": "gzip, identity"}), b'{"a": 1}')
+        self.assertEqual(
+            ex._gzip_decode(raw, {"Content-Encoding": "br, gzip"}), b'{"a": 1}')
 
-    def test_corrupt_deflate_stream_falls_back_to_raw(self):
-        """结构损坏的 deflate 流抛 `zlib.error`，同样要按明文回退。
+    def test_identity_coding_passes_through(self):
+        """只声明 identity / 别的编码时不动正文。"""
+        body = b'{"a": 1}'
+        self.assertEqual(ex._gzip_decode(body, {"Content-Encoding": "identity"}), body)
+        self.assertEqual(ex._gzip_decode(body, {"Content-Encoding": "br"}), body)
+
+    def test_broken_stream_raises_in_strict_mode(self):
+        """声明 gzip 却发明文：默认（成功路径）必须抛，交给重试循环。"""
+        body = b'{"a": 1}'
+        with self.assertRaises(ex.GzipDecodeError):
+            ex._gzip_decode(body, {"Content-Encoding": "gzip"})
+
+    def test_corrupt_deflate_stream_raises(self):
+        """结构损坏的 deflate 流抛 `zlib.error`，必须被包成 `GzipDecodeError`。
 
         关键点：`zlib.error` 的 MRO 里**没有** `OSError`，只接
         `(OSError, EOFError)` 会漏掉它，异常随即穿过 `http_get` 的三层 except。
         """
         body = b"\x1f\x8b\x08\x00" + b"\x00" * 40
-        self.assertEqual(ex._gzip_decode(body, {"Content-Encoding": "gzip"}), body)
+        with self.assertRaises(ex.GzipDecodeError):
+            ex._gzip_decode(body, {"Content-Encoding": "gzip"})
 
-    def test_truncated_gzip_stream_falls_back_to_raw(self):
-        """合法 gzip 流被截断（`EOFError`）也要回退，不是抛。"""
+    def test_truncated_gzip_stream_raises(self):
+        """合法 gzip 流被截断（`EOFError`）同样要抛。"""
         body = gzip.compress(b"hello world")[:10]
-        self.assertEqual(ex._gzip_decode(body, {"Content-Encoding": "gzip"}), body)
+        with self.assertRaises(ex.GzipDecodeError):
+            ex._gzip_decode(body, {"Content-Encoding": "gzip"})
+
+    def test_non_strict_mode_still_falls_back(self):
+        """拼错误详情的路径用 `strict=False`：坏流回退成原字节，不能顶掉提示。"""
+        body = b"\x1f\x8b\x08\x00" + b"\x00" * 40
+        self.assertEqual(
+            ex._gzip_decode(body, {"Content-Encoding": "gzip"}, strict=False), body)
 
     def test_empty_body_is_safe(self):
         self.assertEqual(ex._gzip_decode(b"", {"Content-Encoding": "gzip"}), b"")
@@ -190,11 +218,11 @@ class GzipSuccessPathTest(unittest.TestCase):
             accept="application/vnd.github.raw")
         self.assertEqual(body.decode("utf-8"), "文件内容")
 
-    def test_http_get_survives_corrupt_gzip_body(self):
-        """坏流不能让 `http_get` 抛 `zlib.error`（那会打死整轮导出）。
+    def test_http_get_retries_then_fails_cleanly_on_corrupt_gzip_body(self):
+        """坏流要重试，耗尽后给「解压失败」的可读提示，而不是 `UnicodeDecodeError`。
 
-        用 text/plain 而非 application/json：回退成明文后 `json.loads` 仍会炸，
-        那是刻意的暴露点，不归 `_gzip_decode` 管。
+        以前这里回退成明文，`json.loads` 才炸——崩溃点被推到没有 except 覆盖的
+        类型上。现在由 `GzipDecodeError` 走重试循环，最终包成带 hint 的 RuntimeError。
         """
         body = b"\x1f\x8b\x08\x00" + b"\x00" * 40
         fake = _CaptureUrlopen(body, {
@@ -203,10 +231,14 @@ class GzipSuccessPathTest(unittest.TestCase):
             "X-RateLimit-Remaining": "5000",
         })
         _patch_urlopen(self, fake)
-        got, _ = ex.http_get(
-            "https://api.github.com/repos/x/y/contents/a.txt", "t",
-            accept="application/vnd.github.raw")
-        self.assertEqual(got, body)
+        with self.assertRaises(RuntimeError) as ctx:
+            ex.http_get(
+                "https://api.github.com/repos/x/y/contents/a.txt", "t",
+                accept="application/vnd.github.raw")
+        msg = str(ctx.exception)
+        self.assertIn("解压失败", msg)
+        # 重试到上限：MAX_RETRIES 次都试过才算耗尽
+        self.assertEqual(fake.calls, ex.MAX_RETRIES)
 
     def test_graphql_post_parses_gzipped_json(self):
         payload = {"data": {"repository": {"name": "x"}}}

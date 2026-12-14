@@ -670,11 +670,21 @@ def _looks_like_rate_limit(detail: str) -> bool:
     return "rate limit" in low
 
 
-def _gzip_decode(body: bytes, headers: dict) -> bytes:
+class GzipDecodeError(RuntimeError):
+    """响应声明了 gzip，但正文解不开。
+
+    为什么要一个专门的异常，而不是继续「失败就按明文返回」：回退成**仍是 gzip
+    的字节**只是把崩溃点往后推——`json.loads` / `body.decode("utf-8")` 会抛
+    `UnicodeDecodeError`，而那是**没有**被 `http_get` / `graphql_post` 的
+    except 覆盖的类型，串行调用点会直接「导出失败」退出、并发段静默缺数据。
+    抛一个自己人认识的异常，才能落在「重试 → 耗尽后给可读提示」这条正路上。
+    """
+
+
+def _gzip_decode(body: bytes, headers: dict, strict: bool = True) -> bytes:
     """按 `Content-Encoding` 解压响应正文；非 gzip 时原样返回。
 
-    解码失败**不抛**：按明文处理比打死整轮导出好——真乱码会在后面的
-    `json.loads` 或写盘处暴露。失败形态有三类，**必须全部接住**：
+    失败形态有三类，**必须全部接住**：
 
     - `gzip.BadGzipFile`：代理声明 gzip 却发明文（`OSError` 子类）；
     - `EOFError`：合法 gzip 流被截断；
@@ -683,16 +693,30 @@ def _gzip_decode(body: bytes, headers: dict) -> bytes:
       except：串行调用点直接「导出失败」退出，并发段只留一行 `[warn]` 并
       静默丢数据。
 
+    `strict` 决定失败后的动作，两种都要：
+
+    - `True`（默认，**成功路径用**）：抛 `GzipDecodeError`，交给重试循环；
+    - `False`（**只给拼错误详情的路径用**）：按明文返回。那几处只取 `[:300]`
+      拼提示，正文本来就是 best-effort，不该因为一个坏流把「403 权限不足」
+      变成另一个异常、把真正的失败原因盖掉。
+
+    **多值头**：`Content-Encoding` 允许逗号列表（代理常加 `, identity`）。旧实现
+    用 `enc != "gzip"` 精确匹配，遇到 `gzip, br` 会**静默不解压**，把 gzip 字节
+    当明文交给 `json.loads`。
+
     三个接入点缺一不可：`http_get` 成功路径、`http_get` 错误路径（`HTTPError`
     的 body 同样可能是 gzip 的，漏了会让错误提示变乱码）、`graphql_post`。
     """
     enc = _header_get(headers, "Content-Encoding").lower()
-    if enc != "gzip" or not body:
+    codings = [c.strip() for c in enc.split(",") if c.strip()]
+    if "gzip" not in codings or not body:
         return body
     try:
         return gzip.decompress(body)
-    except (OSError, EOFError, zlib.error):
-        return body
+    except (OSError, EOFError, zlib.error) as e:
+        if not strict:
+            return body
+        raise GzipDecodeError(f"响应解压失败: {type(e).__name__}: {e}") from e
 
 
 # --- 阶段表：顺序即执行顺序，权重只影响进度条平滑度，不影响导出行为 ---
@@ -910,7 +934,29 @@ def _transport_hint(err) -> str:
         return "（连接未建立；检查代理 / 防火墙设置）"
     if isinstance(err, TimeoutError):
         return "（读取超时；网络较慢或响应过大，可重试）"
+    if isinstance(err, GzipDecodeError):
+        # 常见成因：中间代理改写了 Content-Encoding，或响应流在中途被截断。
+        return "（响应正文解压失败，通常是代理改写了 Content-Encoding 或流被截断；可重试）"
     return "（连接异常，可重试）"
+
+
+def _read_error_body(err, what: str = "") -> bytes:
+    """读 `HTTPError` 的正文；读失败**不许**逃逸成 `IncompleteRead`。
+
+    为什么需要这一层：`err.read()` 走的是同一条可放弃通道，但它抛出的
+    `http.client.IncompleteRead` 是 `HTTPException` 子类，**既不是 `HTTPError`
+    也不是 `URLError` / `OSError`**——而我们调用它的位置**就在** `except
+    HTTPError` 块内部。异常从自己的 except 块里冒出去，没有任何外层分支接得住，
+    会直接打死整轮导出。
+
+    读不到正文并不影响判定：状态码已经拿到了，提示可以降级成「HTTP 403 for
+    <url>」。所以这里吞掉并返回空字节，只留一行 `[warn]` 说明正文没读到。
+    """
+    try:
+        return _io_call(lambda: err.read(), what)
+    except (http.client.HTTPException, OSError) as e:
+        log(f"  [warn] 读取错误正文失败（{type(e).__name__}），按无正文处理: {e}")
+        return b""
 
 
 def http_get(url: str, token: str | None, accept: str = "application/vnd.github+json"):
@@ -940,11 +986,16 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
             # that depends on an exact remaining count"），于是「剩 4 次」就停下来
             # 干等一小时的情况完全没必要——真用完会在下一次请求拿 403。
             if remaining.strip() == "0":
-                reset = _header_get(resp_headers, "X-RateLimit-Reset")
-                try:
-                    wait = int(reset or 0) - int(time.time()) + 1
-                except (TypeError, ValueError):
-                    wait = 60
+                reset = _header_get(resp_headers, "X-RateLimit-Reset").strip()
+                # Reset 缺失时不能算 `int(0) - now + 1`：那是个很大的负数，
+                # 下面的 `if wait > 0` 直接跳过等待，等于「配额已用尽却继续硬打」。
+                # 与 _rate_limit_wait 同口径：没给时间就按官方第三段等 60s。
+                wait = 60
+                if reset:
+                    try:
+                        wait = int(reset) - int(time.time()) + 1
+                    except (TypeError, ValueError):
+                        wait = 60
                 if wait > 0:
                     # 日志要说**实际**睡多久：单次等待被截到 RATE_LIMIT_NAP_MAX，
                     # 而 reset 可能在一小时后。写成「等待 1092s」会让人以为
@@ -966,8 +1017,8 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                     # 没有 Retry-After、也没有 Reset 头时不能无脑等 60s：
                     # 权限不足的 403 长得一模一样，白等 3×60s 才报错会让人以为卡死。
                     # 先读一下错误正文，确认是不是限流文案。
-                    raw_probe = _io_call(lambda err=e: err.read(), url)
-                    detail = _gzip_decode(raw_probe, dict(e.headers or {})).decode(
+                    raw_probe = _read_error_body(e, url)
+                    detail = _gzip_decode(raw_probe, dict(e.headers or {}), strict=False).decode(
                         "utf-8", errors="replace")[:300]
                     if not _looks_like_rate_limit(detail):
                         raise RuntimeError(
@@ -990,15 +1041,24 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
                 continue
             # 错误正文同样可能卡在网络上（服务端先发头再慢吞吞吐 body），走同一条可放弃通道；
             # 且它同样可能是 gzip 的——不解压会让 detail 变成一片乱码。
-            raw_detail = _io_call(lambda err=e: err.read(), url)
-            detail = _gzip_decode(raw_detail, dict(e.headers or {})).decode(
+            raw_detail = _read_error_body(e, url)
+            detail = _gzip_decode(raw_detail, dict(e.headers or {}), strict=False).decode(
                 "utf-8", errors="replace")[:300]
             raise RuntimeError(
                 f"HTTP {e.code} for {url}{_http_error_hint(e.code)}: {detail}"
             ) from e
         except urllib.error.URLError as e:
-            _sleep(BACKOFF ** attempt)
+            # 与传输层中断同口径：可继续的降级也要留一行痕迹，否则用户只看到
+            # 「重试耗尽」的最终报错，不知道中间到底发生了什么。
             last_err = e
+            log(f"  [warn] 连接失败（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
+                f"{type(e).__name__}: {e}")
+            _sleep(BACKOFF ** attempt)
+        except GzipDecodeError as e:
+            # 成功路径解压失败：可重试（多半是代理 / 中间设备偶发改写或截断）。
+            last_err = e
+            log(f"  [warn] 响应解压失败（第 {attempt + 1}/{MAX_RETRIES} 次），重试: {e}")
+            _sleep(BACKOFF ** attempt)
         except (http.client.HTTPException, OSError) as e:
             # 传输层中断：连接被对端断开、正文没读完、状态行残缺、超时。
             #
@@ -1505,11 +1565,13 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
             if e.code in (403, 429):
                 wait = _rate_limit_wait(e.headers)
                 if wait is None:
-                    raw_probe = _io_call(lambda err=e: err.read(), "graphql")
-                    detail = _gzip_decode(raw_probe, dict(e.headers or {})).decode(
+                    raw_probe = _read_error_body(e, "graphql")
+                    detail = _gzip_decode(raw_probe, dict(e.headers or {}), strict=False).decode(
                         "utf-8", errors="replace")[:300]
                     if not _looks_like_rate_limit(detail):
-                        raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
+                        raise RuntimeError(
+                            f"GraphQL HTTP {e.code}{_http_error_hint(e.code)}: {detail}"
+                        ) from e
                     wait = 60.0
                     log(f"  [rate-limit] GraphQL HTTP {e.code}"
                         f"（无 Retry-After / Reset），按 {wait:.0f}s 退避 ...")
@@ -1522,13 +1584,23 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
             if e.code >= 500:
                 _sleep(BACKOFF ** attempt)
                 continue
-            raw_detail = _io_call(lambda err=e: err.read(), "graphql")
-            detail = _gzip_decode(raw_detail, dict(e.headers or {})).decode(
+            raw_detail = _read_error_body(e, "graphql")
+            detail = _gzip_decode(raw_detail, dict(e.headers or {}), strict=False).decode(
                 "utf-8", errors="replace")[:300]
-            raise RuntimeError(f"GraphQL HTTP {e.code}: {detail}") from e
+            raise RuntimeError(
+                f"GraphQL HTTP {e.code}{_http_error_hint(e.code)}: {detail}"
+            ) from e
         except urllib.error.URLError as e:
-            _sleep(BACKOFF ** attempt)
+            # 与 http_get 同口径：可继续的降级留一行痕迹。
             last_err = e
+            log(f"  [warn] GraphQL 连接失败（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
+                f"{type(e).__name__}: {e}")
+            _sleep(BACKOFF ** attempt)
+        except GzipDecodeError as e:
+            # 与 http_get 同一修法：坏流要能被重试，而不是变成 UnicodeDecodeError。
+            last_err = e
+            log(f"  [warn] GraphQL 响应解压失败（第 {attempt + 1}/{MAX_RETRIES} 次），重试: {e}")
+            _sleep(BACKOFF ** attempt)
         except (http.client.HTTPException, OSError) as e:
             # 与 http_get 同一漏洞、同一修法：IncompleteRead 等传输层中断
             # 既不是 HTTPError 也不是 URLError，以前会直接冒泡打死整轮检查。
@@ -1537,7 +1609,11 @@ def graphql_post(token: str, query: str, variables: dict | None = None) -> dict:
             log(f"  [warn] GraphQL 连接中断（第 {attempt + 1}/{MAX_RETRIES} 次），重试: "
                 f"{type(e).__name__}: {e}")
             _sleep(BACKOFF ** attempt)
-    raise RuntimeError(f"GraphQL 请求失败{_transport_hint(last_err)}: {last_err}")
+    code = getattr(last_err, "code", None)
+    raise RuntimeError(
+        f"GraphQL 请求失败{_http_error_hint(code)}: "
+        f"{_transport_hint(last_err)}{last_err}"
+    )
 
 
 def map_html_to_aliases(htmls: list, pending: set, aliases: dict) -> None:
