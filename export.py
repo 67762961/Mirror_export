@@ -2345,7 +2345,16 @@ def write_hub_root(
     current = read_hub_version(hub_root).get("version")
     need_assets = not isinstance(current, int) or current != want
 
-    # 1) 入口页与静态资源：版本不符才覆盖（清单只有 HUB_VIEWER_FILES 一处）
+    # 版本戳只说明「上次铺过」，不说明「现在还齐」。用户手滑删掉 _hub/hub.js、
+    # 或者拷贝时漏了一个文件，版本号仍然相符，旧逻辑就再也不补——总览页直接
+    # 白屏或没样式，而导出日志一切正常。这里额外校验每个目标文件是否真的在。
+    if not need_assets:
+        missing = [d for _s, d in HUB_VIEWER_FILES if not (hub_root / d).is_file()]
+        if missing:
+            need_assets = True
+            log(f"  [warn] 总览静态资源缺失，重新铺开: {', '.join(missing)}")
+
+    # 1) 入口页与静态资源：版本不符或资源缺失才覆盖（清单只有 HUB_VIEWER_FILES 一处）
     if need_assets:
         for src_rel, dst_rel in HUB_VIEWER_FILES:
             src = viewer_src / src_rel
