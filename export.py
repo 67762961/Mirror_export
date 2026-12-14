@@ -1156,11 +1156,32 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
     )
 
 
+class Paginated(list):
+    """``paginate`` / ``paginate_skipping`` 的返回容器：仍是 list，额外带截断元信息。
+
+    为什么是 list 子类而不是 (items, meta) 二元组或 dict：
+    10 处调用点全都按 list 用（切片、``len()``、``for``、直接赋给字段），
+    改返回类型会大面积污染调用方与测试；子类让这些用法零改动。
+
+    **切片会退化成普通 list**（``list.__getitem__`` 返回 list），所以任何
+    需要保留标记的地方都必须显式构造 Paginated，不能先切再返回。
+
+    · ``truncated``：撞上了 ``max_items`` 上限，上游**可能**还有更多；
+    · ``capped``：撞上了 10000 条防御上限（比 truncated 更严重，说明分页失控）。
+    """
+
+    def __init__(self, items=(), truncated: bool = False, capped: bool = False):
+        super().__init__(items)
+        self.truncated = truncated
+        self.capped = capped
+
+
 def paginate(url: str, token: str | None, max_items: int, label: str):
     """max_items<=0 或 None → 一直翻页直到没有数据。"""
     unlimited = max_items is None or int(max_items) <= 0
     items = []
     page = 1
+    capped = False
     sep = "&" if "?" in url else "?"
     while unlimited or len(items) < max_items:
         check_cancel()   # 每翻一页检查一次（http_get 内也有，这里是翻页粒度的显式契约）
@@ -1179,9 +1200,14 @@ def paginate(url: str, token: str | None, max_items: int, label: str):
         # 防御：单次最多 10000 条，避免异常翻页
         if page > 100:
             log(f"  [warn] {label}: 已达 10000 条保护上限，停止翻页")
+            capped = True
             break
     if unlimited:
-        return items
+        return Paginated(items, capped=capped)
+    # 每页进 100 条，items 会越过 max_items（max_items=80 时实际是 100），
+    # 所以用 >= 表达「撞上了上限」。宁可多标不可漏标：漏标会让用户
+    # 把截断后的结果当成完整数据。
+    return Paginated(items[:max_items], truncated=(len(items) >= max_items), capped=capped)
     return items[:max_items]
 
 
@@ -1198,6 +1224,7 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
     unlimited = max_items is None or int(max_items) <= 0
     items = []
     page = 1
+    capped = False
     sep = "&" if "?" in url else "?"
     while True:
         check_cancel()   # 同上：翻页粒度
@@ -1216,7 +1243,8 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
                 continue
             items.append(it)
             if not unlimited and len(items) >= max_items:
-                return items
+                # 提前返回只可能是撞上了上限（unlimited 时不会进这个分支）
+                return Paginated(items, truncated=True)
         log(f"  {label}: 已获取 {len(items)}（原始 {page} 页）")
         if len(batch) < 100:
             break
@@ -1224,8 +1252,9 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
         # 防御：单次最多 10000 条，避免异常翻页
         if page > 100:
             log(f"  [warn] {label}: 已达 10000 条保护上限，停止翻页")
+            capped = True
             break
-    return items
+    return Paginated(items, truncated=(not unlimited and len(items) >= max_items), capped=capped)
 
 
 def slim_user(u: dict | None) -> dict:
@@ -3434,6 +3463,19 @@ def export(args) -> Path:
         "branches_reused": 0,
         "branches_stale": False,
     }
+    # 五个顶层列表的「是否撞上 --max-* 上限」标记。
+    # 以前 paginate 切片后什么也不说，用户拿到 80 个 PR 完全看不出
+    # 上游其实有 400 个。这里只登记事实，不参与任何判定（检查侧另行处理）。
+    meta["paginate_truncated"] = {
+        "prs": bool(getattr(raw_prs, "truncated", False)),
+        "issues": bool(getattr(raw_issues_all, "truncated", False)),
+        "tags": bool(getattr(raw_tags, "truncated", False)),
+        "releases": bool(getattr(raw_releases, "truncated", False)),
+        "commits": bool(getattr(raw_commits, "truncated", False)),
+    }
+    if any(meta["paginate_truncated"].values()):
+        _t = [k for k, v in meta["paginate_truncated"].items() if v]
+        log(f"  [warn] 以下列表已达 --max-* 上限，可能还有更多: {', '.join(_t)}")
 
     # --- download images (增量按 blob sha) + 正文外链图片 ---
     tree_image_paths = [
