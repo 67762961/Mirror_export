@@ -1185,6 +1185,23 @@ class Paginated(list):
         self.capped = capped
 
 
+def rewrap_paginated(items, source) -> "Paginated":
+    """用新的条目序列重建 ``Paginated``，并**原样搬运** ``source`` 的截断标记。
+
+    用途：调用方需要对 paginate 的结果再过滤/裁剪一次（例如 issues 防御性剔除
+    PR）。``list`` 的切片与列表推导都会退化成普通 list、把标记丢掉，而
+    ``meta["paginate_truncated"]`` 靠 ``getattr(..., "truncated")`` 取值——
+    丢标记就等于「撞上上限」这件事永远报不出来。
+
+    标记只从 ``source`` 抄，不在过滤结果上重算：过滤不会改变「上游是否还有更多」。
+    """
+    return Paginated(
+        items,
+        truncated=bool(getattr(source, "truncated", False)),
+        capped=bool(getattr(source, "capped", False)),
+    )
+
+
 def paginate(url: str, token: str | None, max_items: int, label: str):
     """max_items<=0 或 None → 一直翻页直到没有数据。"""
     unlimited = max_items is None or int(max_items) <= 0
@@ -3260,7 +3277,14 @@ def export(args) -> Path:
     n_i_fetch = 0
     # 进度分母用「过滤后的条目数」：paginate_skipping 已剔除 PR，
     # 这里再滤一次只作防御（保持行为与旧版一致），不应让分母把 PR 算进去。
-    raw_issues_all = [it for it in raw_issues_all if not it.get("pull_request")]
+    # **必须用 rewrap_paginated 重建**：Paginated 是 list 子类，列表推导会把它
+    # 降级成普通 list，而 meta["paginate_truncated"]["issues"] 靠
+    # getattr(..., "truncated", False) 取值 —— 直接重绑会让该标记恒为 False
+    # （「撞上 --max-issues 上限」永远报不出来，正是本 PR 要消灭的静默）。
+    raw_issues_all = rewrap_paginated(
+        [it for it in raw_issues_all if not it.get("pull_request")],
+        raw_issues_all,
+    )
     progress("Issues", 0, len(raw_issues_all), "开始")
     t_issue = make_throttle(1)
     for i, item in enumerate(raw_issues_all, 1):

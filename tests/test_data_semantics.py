@@ -81,6 +81,38 @@ class PaginatedTruncationTest(unittest.TestCase):
         self.assertIs(type(r[10:20]), list)
         self.assertFalse(hasattr(r[10:20], "truncated"))
 
+    def test_rewrap_carries_truncation_flags(self):
+        """过滤一次不能把截断标记过滤掉（issues 那段就是这么丢的）。"""
+        self._fake_pages()
+        r = ex.paginate("https://api.github.com/x", "t", 150, "t")
+        again = ex.rewrap_paginated([it for it in r if it["n"] % 2 == 0], r)
+        self.assertIsInstance(again, ex.Paginated)
+        self.assertTrue(again.truncated)
+        self.assertEqual(len(again), 75)
+
+    def test_rewrap_keeps_plain_list_usable(self):
+        """来源没有标记时（普通 list）也不能炸，按未截断处理。"""
+        again = ex.rewrap_paginated([1, 2, 3], [1, 2, 3])
+        self.assertIsInstance(again, ex.Paginated)
+        self.assertFalse(again.truncated)
+        self.assertFalse(again.capped)
+        self.assertEqual(again, [1, 2, 3])
+
+    def test_issues_filter_goes_through_rewrap(self):
+        """`export()` 里对 raw_issues_all 的防御性过滤**必须**保留 Paginated。
+
+        这是 `meta["paginate_truncated"]["issues"]` 恒为 False 的根因：
+        列表推导把它降级成普通 list，`getattr(..., "truncated", False)` 就永远
+        取到默认值。`export()` 本身要联网，这里用源码切片钉住写法。
+        """
+        src = Path(ex.__file__).read_text(encoding="utf-8")
+        tail = src.split("raw_issues_all = paginate_skipping(", 1)[1]
+        head = tail.split("progress(\"Issues\", 0", 1)[0]
+        self.assertIn("rewrap_paginated(", head,
+                      "issues 过滤后必须用 rewrap_paginated 搬运截断标记")
+        self.assertNotIn("raw_issues_all = [", head,
+                         "直接列表推导会丢掉 truncated 标记")
+
 
 class PrStatsBackfillTest(unittest.TestCase):
     """P0-3：PR 统计量必须能从已抓到的 files[] 求和，而不是恒 0。"""
@@ -185,7 +217,6 @@ class PrFilesDoneTest(unittest.TestCase):
         self.assertFalse(ex.pr_reuse_ok(old, pr, True, False))
         old["files"] = [{"filename": "a"}]
         self.assertTrue(ex.pr_reuse_ok(old, pr, True, False))
-
 
 class BinaryExtTest(unittest.TestCase):
     """P2：漏网的二进制扩展名会被当文本读成乱码塞进 contents。"""
