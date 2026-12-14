@@ -72,8 +72,14 @@ BINARY_EXT = {
 SKIP_DIR_PREFIX = (".git/", "node_modules/", ".venv/", "__pycache__/")
 
 
-def log(msg: str) -> None:
-    """把一行输出到 stdout。
+# stdout 的写锁：并发段（`parallel_map` 的多个 worker）会各自打日志，
+# 而 `print` 内部是「多次 write」，两个线程交错时会把两行切开，
+# 甚至把 `__PROGRESS__{json}` 机器行撕成两半——GUI 侧解析失败就丢掉这一帧。
+_PRINT_LOCK = threading.Lock()
+
+
+def _safe_print(msg: str) -> None:
+    """往 stdout 写一行，**编码失败不抛**，且整行原子输出。
 
     中文 Windows 的控制台编码是 GBK，遇到 GBK 里没有的字符（`↳`、emoji、
     别的 CJK 扩展字符）时 `print` 会抛 UnicodeEncodeError，把整轮导出/检查
@@ -81,12 +87,21 @@ def log(msg: str) -> None:
     `↳`），以及**上游可控文本**（commit message / PR 标题里带的 emoji）。
     因此这里统一兜底：编码失败时按目标编码替换成 `?` 再输出，绝不让一行日志
     崩掉整个流程。GUI 侧的 stdout 是 UTF-8 管道，不会走到这个分支。
+
+    加锁是为了并发段：锁的粒度是「整行」，调用方不需要自己再锁。
     """
-    try:
-        print(msg, flush=True)
-    except UnicodeEncodeError:
-        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
-        print(msg.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
+    with _PRINT_LOCK:
+        try:
+            print(msg, flush=True)
+        except UnicodeEncodeError:
+            enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+            print(msg.encode(enc, errors="replace").decode(enc, errors="replace"),
+                  flush=True)
+
+
+def log(msg: str) -> None:
+    """把一行输出到 stdout（编码兜底 + 整行原子，见 `_safe_print`）。"""
+    _safe_print(msg)
 
 
 # --- 协作式中断 ---
@@ -868,7 +883,10 @@ def progress(stage: str, done: int, total: int, note: str = "") -> None:
         "stage_n": len(live_weight),
         "overall": overall,
     }
-    print("__PROGRESS__" + json.dumps(payload, ensure_ascii=False), flush=True)
+    # 必须与 log() 共用同一个出口：机器行里同样带上游可控文本（note 就是
+    # commit 首行 / PR 标题），GBK 控制台下同样会抛 UnicodeEncodeError；
+    # 而这一行的崩溃点在进度上报里，会把整轮导出打死在一个「只是显示」的地方。
+    _safe_print("__PROGRESS__" + json.dumps(payload, ensure_ascii=False))
 
 
 def stage_begin(stage: str, total: int = 0) -> None:
