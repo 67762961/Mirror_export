@@ -244,10 +244,22 @@ class PrFilesDoneTest(unittest.TestCase):
     def test_pr_reuse_ok_requires_files(self):
         pr = {"updated_at": "t"}
         old = {"updated_at": "t", "files_fetched": True, "files": [],
-               "pr_comments_fetched": True}
+               "pr_comments_fetched": True,
+               "pr_commits_fetched": True, "commits_list": [{"sha": "a"}]}
         self.assertFalse(ex.pr_reuse_ok(old, pr, True, False))
         old["files"] = [{"filename": "a"}]
         self.assertTrue(ex.pr_reuse_ok(old, pr, True, False))
+
+    def test_pr_reuse_ok_requires_commits(self):
+        """提交列表抓取失败的 PR 不许整条复用——否则永远空着且无提示。"""
+        pr = {"updated_at": "t"}
+        old = {"updated_at": "t", "files_fetched": True, "files": [{"filename": "a"}],
+               "pr_comments_fetched": True, "pr_commits_fetched": False,
+               "commits_list": []}
+        self.assertFalse(ex.pr_reuse_ok(old, pr, True, False))
+        old["pr_commits_fetched"] = True
+        self.assertTrue(ex.pr_reuse_ok(old, pr, True, False))
+
 
 class BinaryExtTest(unittest.TestCase):
     """P2：漏网的二进制扩展名会被当文本读成乱码塞进 contents。"""

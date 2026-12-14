@@ -1385,23 +1385,26 @@ def backfill_pr_stats(entry: dict) -> dict:
     文件自带 additions / deletions）和 commits_list，真实值一直在手里，只是
     从来没写回去——查看器于是把所有 PR 显示成 +0 -0 0 文件。
 
-    · files 抓到过（files_fetched）→ 三个文件统计量按 files[] 求和/计数
+    · files 确实在手里（``pr_files_done``）→ 三个文件统计量按 files[] 求和/计数
     · files 没抓到 → 保持 None（未知），不许写 0
-    · commits 用 pr_commits_fetched 标记；老包没这个键时，commits_list 非空
-      即视为已抓（旧版本从不写该标记，但确实写过 commits_list）
+    · commits 走 ``pr_commits_done``（与复用判据同一份实现）
+
+    **判据必须与 ``pr_reuse_ok`` 完全一致**，不能这里看 ``files_fetched``、
+    那里看 ``pr_files_done``：老包「files 非空但没有 files_fetched 标记」会被
+    复用判据认成已抓（于是命中缓存、不再重抓），却被这里认成没抓（于是跳过
+    回填）——统计量就永远补不上，而 PR.md 承诺的是「老包就地补齐即可」。
 
     原地修改并返回同一个 dict：调用方既有「新抓的 entry」也有「复用的 old」，
     两者都只需就地补齐，不需要拷贝（prev_prs 是读盘缓存、无第二处消费者）。
     """
     files = entry.get("files")
-    if entry.get("files_fetched") and isinstance(files, list):
+    if pr_files_done(entry) and isinstance(files, list):
         entry["changed_files"] = len(files)
         entry["additions"] = sum(int(f.get("additions") or 0) for f in files if isinstance(f, dict))
         entry["deletions"] = sum(int(f.get("deletions") or 0) for f in files if isinstance(f, dict))
     commits_list = entry.get("commits_list")
-    if entry.get("pr_commits_fetched") or commits_list:
-        if isinstance(commits_list, list):
-            entry["commits"] = len(commits_list)
+    if pr_commits_done(entry) and isinstance(commits_list, list):
+        entry["commits"] = len(commits_list)
     return entry
 
 
@@ -2602,6 +2605,27 @@ def pr_files_done(old: dict | None) -> bool:
     return bool(isinstance(old, dict) and old.get("files"))
 
 
+def pr_commits_done(old: dict | None) -> bool:
+    """PR 的提交列表是否**确实**在手里。
+
+    与 ``pr_files_done`` 同风格，但语义不同：PR 确实可能「只有 1 个提交」，
+    却不可能「0 个提交」——所以「空列表」同样判「没抓到」。区分方式是
+    ``pr_commits_fetched`` 标记：**有标记就信标记**（抓到 0 条也算已确认，
+    与 comments 同口径），没标记的老包退回「列表非空即已抓」（旧版本从不
+    写该标记，但确实写过 commits_list）。
+
+    为什么需要这个判据：``pr_reuse_ok`` 此前只看 files + comments。PR commits
+    抓取失败（``pr_commits=[]``、标记 False）的条目，只要 ``updated_at`` 没变
+    就整条复用，``commits_list`` 永远是空、且没有任何提示——正是「失败 ≠ 空
+    结果」禁止的那种固化。
+    """
+    if not isinstance(old, dict):
+        return False
+    if "pr_commits_fetched" in old:
+        return bool(old.get("pr_commits_fetched"))
+    return bool(old.get("commits_list"))
+
+
 def pr_reuse_ok(old: dict | None, pr: dict, incremental: bool, skip_details: bool) -> bool:
     """整个 PR 条目能否整条复用（详情 + 评论都确认过、且 updated_at 未变）。"""
     return bool(
@@ -2610,6 +2634,7 @@ def pr_reuse_ok(old: dict | None, pr: dict, incremental: bool, skip_details: boo
         and isinstance(old, dict)
         and old.get("updated_at") == pr.get("updated_at")
         and pr_files_done(old)
+        and pr_commits_done(old)
         and comment_reuse_ok("pr", old)
     )
 
@@ -3191,6 +3216,7 @@ def export(args) -> Path:
         pr_commits = []
         files_fetched = False
         pr_comments_fetched = False
+        pr_commits_fetched = False
         # 三处 paginate 的原始返回值：截断事实只能从 Paginated 标记读，
         # 统一交给 pr_truncation_flags() 推导（唯一实现，单测直接覆盖）
         raw_files = None
@@ -3209,6 +3235,10 @@ def export(args) -> Path:
                 # fetched → 结果不带 files 键、has_diff 为 False（未知），
                 # 而不是以前那样伪造一个「抓到了 0 个文件」。
                 pr_commits = [map_commit(c) for c in raw_pc]
+                # 与 files / comments 同口径：抓到了（哪怕 0 条）就是「已确认」，
+                # 不能用 `bool(pr_commits)` 代替——那会让「PR 只有 0 条提交」的
+                # 条目每轮都重拉，且永远写不出「已抓」的标记。
+                pr_commits_fetched = True
             except Exception as e:
                 log(f"  [warn] PR#{num} commits 失败: {e}")
             # PR 对话评论**无条件抓一次**。
@@ -3240,10 +3270,10 @@ def export(args) -> Path:
         entry["commits_list"] = pr_commits
         # 成功标记：与 files 内容解耦，保证「抓到空结果」与「没抓到」可区分
         entry["files_fetched"] = files_fetched
-        # PR 提交条数的成功标记：与 files_fetched 同口径，用来区分
-        # 「PR 真没有提交」与「没抓过」。老包没有这个键，backfill_pr_stats
-        # 会退化成看 commits_list 是否非空。
-        entry["pr_commits_fetched"] = bool(not args.skip_details and pr_commits)
+        # PR 提交条数的成功标记：与 files_fetched / pr_comments_fetched 同口径，
+        # 抓到了（含 0 条）就是 True。用 `bool(pr_commits)` 会把「0 条」当成
+        # 「没抓过」，那条 PR 每轮重拉且永远写不出标记（与 pr_commits_done 打架）。
+        entry["pr_commits_fetched"] = pr_commits_fetched
         # PR 评论**必须用独立键**，不能沿用 comments_fetched：
         # 旧实现那个恒假闸门给所有 PR 写过假的 comments_fetched=true，
         # 键名相同就永远命中复用、永远不重抓。换键后旧包等价于「从来没有标记」，
