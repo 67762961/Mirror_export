@@ -68,6 +68,15 @@ BINARY_EXT = {
     ".xlsx", ".xls", ".xlsm", ".docx", ".doc", ".pptx", ".ppt",
     ".ttf", ".otf", ".woff", ".woff2", ".eot",
     ".class", ".jar", ".pyc", ".pyo", ".o", ".a", ".lib",
+    # 数据 / 模型 / 音视频 / 其它二进制：漏一个就会按 UTF-8 读成乱码塞进
+    # contents，既浪费配额又让查看器显示一屏替换符。这里只追加、不重排、不删。
+    ".parquet", ".feather", ".arrow", ".orc", ".avro", ".h5", ".hdf5",
+    ".npy", ".npz", ".pkl", ".pickle", ".joblib", ".onnx", ".pt", ".pth",
+    ".ckpt", ".safetensors", ".pb", ".tflite", ".msgpack", ".sqlite",
+    ".sqlite3", ".db", ".mdb", ".iso", ".img", ".dmg", ".msi", ".deb",
+    ".rpm", ".apk", ".aab", ".ipa", ".wasm", ".flac", ".aac", ".ogg",
+    ".opus", ".m4a", ".mkv", ".flv", ".m4v", ".webm", ".psd", ".ai",
+    ".eps", ".sketch", ".blend", ".fbx", ".obj", ".stl", ".glb", ".gltf",
 }
 
 SKIP_DIR_PREFIX = (".git/", "node_modules/", ".venv/", "__pycache__/")
