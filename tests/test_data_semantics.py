@@ -1,0 +1,298 @@
+# -*- coding: utf-8 -*-
+"""PR-4 引入的数据语义契约（P0-3 / P0-5 / P1-4 + P2 九条）。
+
+改 `paginate` / `map_commit` / `backfill_pr_stats` / `pr_files_done` /
+`is_textish` / `load_asset_index` / `save_asset_index` /
+`resolve_attachment_aliases` 前先读：
+
+1. **没问过就编数字**是这里反复出现的一类缺陷：`map_pr` 写 `or 0`、`map_commit`
+   写 `files: []`、`paginate` 切完片不吭声、`compare` 裁完不标记——共同点都是
+   「上游没给答案，我们却写了一个确定的答案」，下游再也分不出「没有」与「未知」。
+2. **抓失败 ≠ 空结果**：失败必须留痕（`None` / 标记 / `[warn]`），不能固化成空。
+3. **截断必须说**：撞上 `--max-*`、200 条评论、100 条 compare 都要能被看见。
+
+全部离线，不联网。
+"""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import export as ex  # noqa: E402
+
+
+class PaginatedTruncationTest(unittest.TestCase):
+    """分页撞上限时必须有可读的截断标记。"""
+
+    def setUp(self):
+        ex.reset_cancel()
+        self._orig = ex.http_get
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        ex.http_get = self._orig
+        ex.reset_cancel()
+
+    def _fake_pages(self, total_pages=3, per=100):
+        def fake(url, token, *a, **k):
+            page = int(url.rsplit("page=", 1)[-1])
+            if page > total_pages:
+                return [], {}
+            return ([{"n": (page - 1) * per + i} for i in range(per)], {})
+        ex.http_get = fake
+
+    def test_result_is_still_a_list(self):
+        """10 处调用点与既有测试都按 list 用，容器必须仍是 list。"""
+        self._fake_pages()
+        r = ex.paginate("https://api.github.com/x", "t", 150, "t")
+        self.assertIsInstance(r, list)
+        self.assertEqual(len(r), 150)
+
+    def test_truncated_when_hitting_max(self):
+        self._fake_pages()
+        r = ex.paginate("https://api.github.com/x", "t", 150, "t")
+        self.assertTrue(r.truncated)
+
+    def test_not_truncated_when_under_max(self):
+        self._fake_pages(total_pages=1)
+        r = ex.paginate("https://api.github.com/x", "t", 500, "t")
+        self.assertEqual(len(r), 100)
+        self.assertFalse(r.truncated)
+
+    def test_zero_means_unlimited_and_never_truncated(self):
+        self._fake_pages(total_pages=2)
+        r = ex.paginate("https://api.github.com/x", "t", 0, "t")
+        self.assertEqual(len(r), 200)
+        self.assertFalse(r.truncated)
+
+    def test_skipping_variant_reports_truncation(self):
+        self._fake_pages()
+        r = ex.paginate_skipping("https://api.github.com/x", "t", 50, "t")
+        self.assertEqual(len(r), 50)
+        self.assertTrue(r.truncated)
+
+    def test_slice_degrades_to_plain_list(self):
+        """切片丢掉标记是已知取舍（见 Paginated 的 docstring），钉住它。"""
+        self._fake_pages()
+        r = ex.paginate("https://api.github.com/x", "t", 150, "t")
+        self.assertIs(type(r[10:20]), list)
+        self.assertFalse(hasattr(r[10:20], "truncated"))
+
+
+class PrStatsBackfillTest(unittest.TestCase):
+    """P0-3：PR 统计量必须能从已抓到的 files[] 求和，而不是恒 0。"""
+
+    def _pr(self, **kw):
+        return ex.map_pr({"number": 1, **kw})
+
+    def test_map_pr_writes_none_not_zero(self):
+        pr = self._pr()
+        for k in ("additions", "deletions", "changed_files", "commits", "comments"):
+            self.assertIsNone(pr[k], f"{k} 应为 None（未知），不能编成 0")
+
+    def test_backfill_sums_files(self):
+        entry = self._pr()
+        entry["files_fetched"] = True
+        entry["files"] = [
+            {"additions": 10, "deletions": 2},
+            {"additions": 5, "deletions": 3},
+        ]
+        ex.backfill_pr_stats(entry)
+        self.assertEqual(entry["changed_files"], 2)
+        self.assertEqual(entry["additions"], 15)
+        self.assertEqual(entry["deletions"], 5)
+
+    def test_backfill_without_files_keeps_none(self):
+        entry = self._pr()
+        ex.backfill_pr_stats(entry)
+        self.assertIsNone(entry["additions"], "没抓到 files 时不许写 0")
+        self.assertIsNone(entry["changed_files"])
+
+    def test_backfill_counts_commits(self):
+        entry = self._pr()
+        entry["pr_commits_fetched"] = True
+        entry["commits_list"] = [{"sha": "a"}, {"sha": "b"}]
+        ex.backfill_pr_stats(entry)
+        self.assertEqual(entry["commits"], 2)
+
+    def test_backfill_returns_same_dict(self):
+        """原地修改：调用方既传新 entry 也传复用的 old，不能换对象。"""
+        entry = self._pr()
+        self.assertIs(ex.backfill_pr_stats(entry), entry)
+
+    def test_old_package_without_marker_still_backfills(self):
+        """老包没有 pr_commits_fetched，但 commits_list 非空，仍应回填。"""
+        entry = self._pr()
+        entry["commits_list"] = [{"sha": "a"}]
+        ex.backfill_pr_stats(entry)
+        self.assertEqual(entry["commits"], 1)
+
+
+class HasDiffTwoStatesTest(unittest.TestCase):
+    """P0-5：has_diff 只表示「真抓到过 diff」，不表示「有 files 键」。"""
+
+    RAW = {
+        "sha": "abc",
+        "commit": {"message": "m", "author": {"name": "n", "date": "d"}},
+        "parents": [{"sha": "p"}],
+    }
+
+    def test_unknown_has_no_files_key(self):
+        c = ex.map_commit(self.RAW)
+        self.assertFalse(c["has_diff"])
+        self.assertNotIn("files", c, "没查过 diff 时不许写 files 键")
+
+    def test_fetched_empty_is_a_real_answer(self):
+        c = ex.map_commit(self.RAW, [], fetched=True)
+        self.assertTrue(c["has_diff"])
+        self.assertEqual(c["files"], [])
+
+    def test_fetched_with_files(self):
+        c = ex.map_commit(self.RAW, [{"filename": "x"}], fetched=True)
+        self.assertTrue(c["has_diff"])
+        self.assertEqual(len(c["files"]), 1)
+
+    def test_files_without_fetched_does_not_claim_has_diff(self):
+        """两个事实独立：给了 files 不等于声明抓过（不替调用方编标记）。"""
+        c = ex.map_commit(self.RAW, [{"filename": "x"}])
+        self.assertFalse(c["has_diff"])
+        self.assertEqual(len(c["files"]), 1)
+
+
+class PrFilesDoneTest(unittest.TestCase):
+    """P1-4：复用判据以 files 非空为准，增量可自愈。"""
+
+    def test_empty_files_is_not_done(self):
+        old = {"files_fetched": True, "files": []}
+        self.assertFalse(ex.pr_files_done(old), "标记为真但 files 为空 → 必须重抓")
+
+    def test_missing_files_key_is_not_done(self):
+        self.assertFalse(ex.pr_files_done({"files_fetched": True}))
+
+    def test_nonempty_files_is_done_even_without_marker(self):
+        self.assertTrue(ex.pr_files_done({"files": [{"filename": "a"}]}))
+
+    def test_none_is_not_done(self):
+        self.assertFalse(ex.pr_files_done(None))
+
+    def test_pr_reuse_ok_requires_files(self):
+        pr = {"updated_at": "t"}
+        old = {"updated_at": "t", "files_fetched": True, "files": [],
+               "pr_comments_fetched": True}
+        self.assertFalse(ex.pr_reuse_ok(old, pr, True, False))
+        old["files"] = [{"filename": "a"}]
+        self.assertTrue(ex.pr_reuse_ok(old, pr, True, False))
+
+
+class BinaryExtTest(unittest.TestCase):
+    """P2：漏网的二进制扩展名会被当文本读成乱码塞进 contents。"""
+
+    def test_data_and_model_extensions_are_binary(self):
+        for name in ("a.parquet", "m.onnx", "w.safetensors", "d.sqlite3", "v.webm"):
+            self.assertFalse(ex.is_textish(name), name)
+
+    def test_text_files_stay_text(self):
+        for name in ("LICENSE", "README.md", "a.py", "Makefile", "a.json"):
+            self.assertTrue(ex.is_textish(name), name)
+
+    def test_extension_match_is_case_insensitive(self):
+        self.assertFalse(ex.is_textish("A.PARQUET"))
+
+    def test_old_entries_are_kept(self):
+        for name in ("a.png", "a.zip", "a.docx", "a.jar"):
+            self.assertIn(Path(name).suffix, ex.BINARY_EXT)
+
+
+class AssetIndexWarnTest(unittest.TestCase):
+    """P2：索引读写失败不许静默（静默的后果是图片全部重下）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_missing_index_is_empty_dict(self):
+        self.assertEqual(ex.load_asset_index(self.out), {})
+
+    def test_corrupt_index_falls_back_to_empty(self):
+        (self.out / "assets").mkdir(parents=True)
+        (self.out / "assets" / ".index.json").write_text("{bad", encoding="utf-8")
+        self.assertEqual(ex.load_asset_index(self.out), {})
+
+    def test_non_object_index_falls_back_to_empty(self):
+        (self.out / "assets").mkdir(parents=True)
+        (self.out / "assets" / ".index.json").write_text("[1,2]", encoding="utf-8")
+        self.assertEqual(ex.load_asset_index(self.out), {})
+
+    def test_round_trip(self):
+        self.assertTrue(ex.save_asset_index(self.out, {"a.png": "sha1"}))
+        self.assertEqual(ex.load_asset_index(self.out), {"a.png": "sha1"})
+
+    def test_save_returns_false_on_failure(self):
+        """assets 是文件而不是目录 → 写盘失败，必须返回 False。"""
+        (self.out / "assets").write_text("not a dir", encoding="utf-8")
+        self.assertFalse(ex.save_asset_index(self.out, {"x": "y"}))
+
+
+class GraphqlCommentPagingTest(unittest.TestCase):
+    """P2：附件解析只取 100 条评论，第 101 条往后的附件永远 404。"""
+
+    URL = "https://github.com/user-attachments/assets/aaa"
+
+    def setUp(self):
+        self._orig = ex.graphql_post
+        self.queries = []
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        ex.graphql_post = self._orig
+
+    def _install(self, always_more):
+        def fake(token, q, variables=None):
+            self.queries.append(q)
+            second = "after:" in q
+            return {"data": {"repository": {"p1": {
+                "bodyHTML": "",
+                "comments": {
+                    "pageInfo": {"hasNextPage": always_more or not second,
+                                 "endCursor": "CUR"},
+                    "nodes": [],
+                },
+            }}}}
+        ex.graphql_post = fake
+
+    def _run(self):
+        return ex.resolve_attachment_aliases(
+            "o/r", [{"number": 1, "body": f"![a]({self.URL})"}], [], [], "tok"
+        )
+
+    def test_second_page_is_requested_when_has_next(self):
+        self._install(always_more=False)
+        self._run()
+        self.assertEqual(len(self.queries), 2)
+        self.assertIn('after: "CUR"', self.queries[1])
+
+    def test_no_second_page_when_exhausted(self):
+        def fake(token, q, variables=None):
+            self.queries.append(q)
+            return {"data": {"repository": {"p1": {
+                "bodyHTML": "",
+                "comments": {"pageInfo": {"hasNextPage": False, "endCursor": "CUR"},
+                             "nodes": []},
+            }}}}
+        ex.graphql_post = fake
+        self._run()
+        self.assertEqual(len(self.queries), 1)
+
+    def test_paging_stops_at_two_pages(self):
+        """上限保留（避免无限翻），但最多两页。"""
+        self._install(always_more=True)
+        self._run()
+        self.assertEqual(len(self.queries), 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
