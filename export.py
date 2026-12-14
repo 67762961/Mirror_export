@@ -1349,11 +1349,22 @@ def map_issue(item: dict, comments: list | None = None) -> dict:
     }
 
 
-def map_commit(item: dict, files: list | None = None) -> dict:
+def map_commit(item: dict, files: list | None = None, fetched: bool = False) -> dict:
+    """把 GitHub 提交条目映射成镜像条目。
+
+    ``fetched`` 与 ``files`` 是**两个独立事实**，不能互相推导：
+      · ``files`` 是文件 diff 清单，``None`` 表示「没查过」，``[]`` 表示
+        「查过了、确实没有文件」；
+      · ``fetched`` 表示「真打过 /commits/{sha}（或分支 compare 拿到了 diff）」。
+    以前用 ``files is not None`` 反推 ``has_diff``，而 ``files`` 键又无条件写出，
+    于是「没查过」被写成 ``files: []`` + ``has_diff: true``——空数组在 JS 里是
+    truthy，查看器（gitgraph.js 的 ``!!node.files``）据此给每个 PR 提交都画上
+    「有 diff」标记，点进去却是「文件变更 (0)」。
+    """
     c = item.get("commit") or {}
     author = c.get("author") or {}
     committer = c.get("committer") or {}
-    return {
+    entry = {
         "sha": item.get("sha"),
         "html_url": item.get("html_url"),
         "message": c.get("message") or "",
@@ -1366,10 +1377,15 @@ def map_commit(item: dict, files: list | None = None) -> dict:
         "committer": slim_user(item.get("committer")),
         "parents": [p.get("sha") for p in (item.get("parents") or [])],
         "verified": (c.get("verification") or {}).get("verified"),
-        "files": files if files is not None else [],
         "stats": item.get("stats") or {},
-        "has_diff": files is not None,
+        # has_diff 只表示「真抓到过 diff」，不是「有 files 键」
+        "has_diff": bool(fetched),
     }
+    # files 键**只在真抓到 diff 时存在**：键存在 = 已有确定结果（可能是空列表），
+    # 键缺失 = 没查过。查看器与增量复用判据都按这个语义读。
+    if files is not None:
+        entry["files"] = files
+    return entry
 
 
 def map_file(f: dict) -> dict:
@@ -2507,8 +2523,8 @@ def build_commit_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: 
     """
     sha = c.get("sha")
     # 命中缓存且不需要补 diff → **原样返回旧对象**。
-    # 这一条必须保留旧语义：重建会走 map_commit()，而它把 files 默认成 []，
-    # 会让「有 diff 但文件列表恰好为空」的条目被改写成「没抓过」。
+    # 这一条必须保留旧语义：重建会丢掉旧条目上「已有确定结果」的痕迹，
+    # 让「有 diff 但文件列表恰好为空」被改写成「没抓过」。
     if not needs_fetch and old is not None and not commit_needs_diff(old, skip_details):
         return old
     files = []
@@ -2522,7 +2538,7 @@ def build_commit_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: 
         stats = old.get("stats") or {}
     c2 = dict(c)
     c2["stats"] = stats
-    entry = map_commit(c2, files if fetched else [])
+    entry = map_commit(c2, files if fetched else None, fetched=fetched)
     entry["has_diff"] = bool(fetched) or has_diff_done(old)
     if not fetched and old:
         if old.get("files") is not None:
@@ -3021,7 +3037,10 @@ def export(args) -> Path:
                 log(f"  [warn] PR#{num} files 失败: {e}")
             try:
                 raw_pc = paginate(f"{API}/repos/{repo}/pulls/{num}/commits", token, 100, f"pr#{num} commits")
-                pr_commits = [map_commit(c, []) for c in raw_pc]
+                # /pulls/{n}/commits 从不返回文件 diff，这里既没传 files 也没传
+                # fetched → 结果不带 files 键、has_diff 为 False（未知），
+                # 而不是以前那样伪造一个「抓到了 0 个文件」。
+                pr_commits = [map_commit(c) for c in raw_pc]
             except Exception as e:
                 log(f"  [warn] PR#{num} commits 失败: {e}")
             # PR 对话评论**无条件抓一次**。
