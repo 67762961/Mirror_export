@@ -2357,6 +2357,9 @@ def write_hub_root(
       - 同版本重跑导出：不碰它们，用户手工改过的入口页得以保留；
       - viewer/hub/ 升级后改了 ``HUB_ASSET_VERSION``：自动覆盖成新版；
       - 老目录没有戳：视为过旧，直接升到当前版本。
+    * 同版本但**目标文件缺失**（用户误删 / 拷包漏文件）：只补缺的那几个，
+      不整块重铺——入口页可能被用户改过，补一个 css 不该把改动冲掉。
+      版本戳在这种情况不重写（版本没变）。
     * ``repos.js`` 与版本无关，永远走「读旧 → 追加 → 原子替换」。
     * ``folder`` 是项目文件夹在根目录下的相对名（可含子目录，用 / 分隔）。
     """
@@ -2365,20 +2368,26 @@ def write_hub_root(
     want = HUB_ASSET_VERSION if asset_version is None else int(asset_version)
 
     current = read_hub_version(hub_root).get("version")
-    need_assets = not isinstance(current, int) or current != want
+    need_all = not isinstance(current, int) or current != want
 
     # 版本戳只说明「上次铺过」，不说明「现在还齐」。用户手滑删掉 _hub/hub.js、
     # 或者拷贝时漏了一个文件，版本号仍然相符，旧逻辑就再也不补——总览页直接
     # 白屏或没样式，而导出日志一切正常。这里额外校验每个目标文件是否真的在。
-    if not need_assets:
+    #
+    # 注意补的**只是缺的那几个**：同版本下用户可能手改过入口页，整块重铺会
+    # 把他的改动冲掉（「同版本不碰入口页」这条承诺不能被一次补文件推翻）。
+    missing: list[str] = []
+    if not need_all:
         missing = [d for _s, d in HUB_VIEWER_FILES if not (hub_root / d).is_file()]
         if missing:
-            need_assets = True
             log(f"  [warn] 总览静态资源缺失，重新铺开: {', '.join(missing)}")
 
-    # 1) 入口页与静态资源：版本不符或资源缺失才覆盖（清单只有 HUB_VIEWER_FILES 一处）
-    if need_assets:
+    # 1) 入口页与静态资源：版本不符写全部，版本相符但缺文件只补缺的
+    #    （清单只有 HUB_VIEWER_FILES 一处）
+    if need_all or missing:
         for src_rel, dst_rel in HUB_VIEWER_FILES:
+            if not need_all and dst_rel not in missing:
+                continue
             src = viewer_src / src_rel
             if not src.exists():
                 raise FileNotFoundError(f"缺少 viewer 文件: {src}")
@@ -2386,34 +2395,35 @@ def write_hub_root(
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(src.read_bytes())
 
-        # 2) 升到新布局后清理旧 hub/ 目录（旧版把静态资源放在这里）。
-        #    只删我们自己生成的那几个文件名，不整目录递归删除——
-        #    万一用户往 hub/ 里放过自己的东西，不能连带删掉。
-        old_dir = hub_root / "hub"
-        legacy = ("hub.css", "hub.js", "app.css")
-        if old_dir.is_dir():
-            for name in legacy:
-                f = old_dir / name
-                if f.is_file():
-                    try:
-                        f.unlink()
-                    except OSError:
-                        pass
-            try:
-                old_dir.rmdir()   # 只有空目录才会成功
-            except OSError:
-                pass
+        if need_all:
+            # 2) 升到新布局后清理旧 hub/ 目录（旧版把静态资源放在这里）。
+            #    只删我们自己生成的那几个文件名，不整目录递归删除——
+            #    万一用户往 hub/ 里放过自己的东西，不能连带删掉。
+            old_dir = hub_root / "hub"
+            legacy = ("hub.css", "hub.js", "app.css")
+            if old_dir.is_dir():
+                for name in legacy:
+                    f = old_dir / name
+                    if f.is_file():
+                        try:
+                            f.unlink()
+                        except OSError:
+                            pass
+                try:
+                    old_dir.rmdir()   # 只有空目录才会成功
+                except OSError:
+                    pass
 
-        # 3) 原子写版本戳
-        stamp = hub_root / HUB_DIR / "version.json"
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        tmp = stamp.with_name("version.json.tmp")
-        tmp.write_text(
-            json.dumps({"version": want, "files": [d for _s, d in HUB_VIEWER_FILES]},
-                       ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, stamp)
+            # 3) 原子写版本戳
+            stamp = hub_root / HUB_DIR / "version.json"
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = stamp.with_name("version.json.tmp")
+            tmp.write_text(
+                json.dumps({"version": want, "files": [d for _s, d in HUB_VIEWER_FILES]},
+                           ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, stamp)
 
     # 4) 清单：读旧 → 追加（已存在则不重复）→ 原子替换
     repos_path = hub_root / "repos.js"
