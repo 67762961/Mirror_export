@@ -1870,46 +1870,68 @@ def resolve_attachment_aliases(repo: str, prs: list, issues: list, releases: lis
         return aliases
     log(f"  GraphQL 解析附件直链: pending={len(pending)}, prs={len(pr_need)}, issues={len(iss_need)}, releases={len(rel_need)}")
 
-    # PR：bodyHTML + issue comments bodyHTML
-    for batch in _batched([n for n in pr_need if n is not None], 8):
-        parts = [
-            f"p{n}: pullRequest(number: {int(n)}) "
-            f"{{ bodyHTML comments(first: 100) {{ nodes {{ bodyHTML }} }} }}"
-            for n in batch
-        ]
-        q = f'query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {" ".join(parts)} }} }}'
-        try:
-            obj = graphql_post(token, q)
-        except Exception as e:
-            log(f"  [warn] GraphQL PR 附件解析失败: {e}")
-            continue
-        repo_data = ((obj.get("data") or {}).get("repository") or {})
-        for n in batch:
-            node = repo_data.get(f"p{n}") or {}
-            htmls = [node.get("bodyHTML") or ""]
-            for c in ((node.get("comments") or {}).get("nodes") or []):
-                htmls.append(c.get("bodyHTML") or "")
-            map_html_to_aliases(htmls, pending, aliases)
+    def _comment_htmls(kind: str, ids: list) -> None:
+        """按 kind 拉 bodyHTML + 评论 bodyHTML，最多两页（100 + 100）。
 
-    for batch in _batched([n for n in iss_need if n is not None], 8):
-        parts = [
-            f"i{n}: issue(number: {int(n)}) "
-            f"{{ bodyHTML comments(first: 100) {{ nodes {{ bodyHTML }} }} }}"
-            for n in batch
-        ]
-        q = f'query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {" ".join(parts)} }} }}'
-        try:
-            obj = graphql_post(token, q)
-        except Exception as e:
-            log(f"  [warn] GraphQL Issue 附件解析失败: {e}")
-            continue
-        repo_data = ((obj.get("data") or {}).get("repository") or {})
-        for n in batch:
-            node = repo_data.get(f"i{n}") or {}
-            htmls = [node.get("bodyHTML") or ""]
-            for c in ((node.get("comments") or {}).get("nodes") or []):
-                htmls.append(c.get("bodyHTML") or "")
-            map_html_to_aliases(htmls, pending, aliases)
+        旧实现只取 `comments(first: 100)`，第 101 条往后的附件永远解析不到：
+        那些图片在私有库里是 404 直链，解析不到就等于裂图，而日志只说
+        「仍未解析 N」——用户完全不知道是被 100 条截断的。翻到第二页能把
+        绝大多数长讨论盖住；两页仍是上限，超出部分会在日志里如实说明。
+        """
+        alias_pre = "p" if kind == "pullRequest" else "i"
+        node_key = "pullRequest" if kind == "pullRequest" else "issue"
+        for batch in _batched([n for n in ids if n is not None], 8):
+            cursors: dict = {}
+            still_more: set = set()   # 第二页仍 hasNextPage 的编号
+            for page in (1, 2):
+                parts = []
+                for n in batch:
+                    after = cursors.get(n)
+                    if page > 1 and not after:
+                        continue   # 第一页已经到底，不用再问
+                    after_arg = f', after: {json.dumps(after)}' if after else ""
+                    parts.append(
+                        f"{alias_pre}{n}: {node_key}(number: {int(n)}) "
+                        f"{{ bodyHTML comments(first: 100{after_arg}) "
+                        f"{{ pageInfo {{ hasNextPage endCursor }} nodes {{ bodyHTML }} }} }}"
+                    )
+                if not parts:
+                    break
+                q = (f'query {{ repository(owner: {json.dumps(owner)}, '
+                     f'name: {json.dumps(name)}) {{ {" ".join(parts)} }} }}')
+                try:
+                    obj = graphql_post(token, q)
+                except Exception as e:
+                    log(f"  [warn] GraphQL {node_key} 附件解析失败: {e}")
+                    break
+                repo_data = ((obj.get("data") or {}).get("repository") or {})
+                for n in batch:
+                    node = repo_data.get(f"{alias_pre}{n}") or {}
+                    htmls = [node.get("bodyHTML") or ""]
+                    comments = node.get("comments") or {}
+                    for c in (comments.get("nodes") or []):
+                        htmls.append(c.get("bodyHTML") or "")
+                    map_html_to_aliases(htmls, pending, aliases)
+                    info = comments.get("pageInfo") or {}
+                    has_next = bool(info.get("hasNextPage") and info.get("endCursor"))
+                    if page == 1 and has_next:
+                        cursors[n] = info["endCursor"]
+                    else:
+                        cursors.pop(n, None)
+                        if page == 2 and has_next:
+                            still_more.add(n)
+                if page == 1 and cursors:
+                    log(f"  GraphQL {node_key} 评论超过 100 条，翻第二页: {len(cursors)} 个")
+                if not cursors:
+                    break
+            if still_more:
+                # 两页都满了，说明还有没解析到的评论——必须说出来，
+                # 否则用户只会看到「仍未解析 N」却不知道是被上限截断的。
+                log(f"  [warn] GraphQL {node_key} 评论超过 200 条，"
+                    f"其余附件未解析: {len(still_more)} 个")
+
+    _comment_htmls("pullRequest", pr_need)
+    _comment_htmls("issue", iss_need)
 
     if rel_need:
         q = (
