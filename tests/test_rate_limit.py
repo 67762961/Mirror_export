@@ -162,6 +162,24 @@ class RateLimitWaitTest(unittest.TestCase):
     def test_no_headers_at_all_returns_none(self):
         self.assertIsNone(ex._rate_limit_wait({}))
 
+    def test_reset_missing_waits_full_minute(self):
+        """P3-4：`remaining==0` 但**没有** Reset 头 → 必须等 60s，不能只等 1s。
+
+        旧实现 `int(reset or 0) - now + 1` 在这里得到一个大负数，`wait > 0` 为假、
+        返回 1.0——配额已经用尽却只等 1 秒，下一次请求必然又是 403，三次重试
+        瞬间耗光，导出直接失败。官方第三段就是「没有时间头 → 等 ≥60s」。
+        """
+        self.assertEqual(ex._rate_limit_wait({"X-RateLimit-Remaining": "0"}), 60.0)
+
+    def test_reset_empty_string_waits_full_minute(self):
+        """空串与缺失同口径（服务端偶尔给空值，不能算成 epoch 0）。"""
+        h = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": ""}
+        self.assertEqual(ex._rate_limit_wait(h), 60.0)
+
+    def test_reset_unparsable_waits_full_minute(self):
+        h = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "soon"}
+        self.assertEqual(ex._rate_limit_wait(h), 60.0)
+
     def test_none_headers_returns_none(self):
         self.assertIsNone(ex._rate_limit_wait(None))
 

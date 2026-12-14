@@ -1,4 +1,4 @@
-﻿### 项目概况与技术栈
+### 项目概况与技术栈
 - 本项目是 Mirror_export（GitHub 内网只读镜像导出工具）：在外网拉取仓库 PR / Issue / Commit / Tag / Release / 文件树，生成可拷入内网、用浏览器离线浏览的自包含静态站。
 - 后端导出基于 Python 3.8+ 标准库（`urllib` / `json` / `argparse`），无 pip 依赖；图形界面使用 **PyQt6 + PyQt6-Fluent-Widgets**（`app_gui.py` 只做启动，界面在 `ui/`，与界面无关的逻辑在 `gui_core.py`），可打包为 `dist/Mirror_export.exe`。
 - 前端查看器为纯静态 HTML/CSS/JS（`viewer/`），数据以 `data/*.js` 注入 `window.GH_DATA`，兼容 `file://` 协议，无需本地服务器。
@@ -99,7 +99,7 @@
 - 分支树的 `overflow`（「可横向滚动」提示）按**整行泳道数** `laneCount` 判定，不能只看本行提交所在的 `lane`：某行活跃泳道可能比提交自身更靠右，只看 lane 会漏报。
 - 预计算文件差异（`precomputedFiles`）比对 ref 时**必须同时比 type**（用 `refKey`，如 `branch:main` / `tag:main`）：仓库里可能同名分支与标签，只比 `name` 会把「默认分支→某分支」的差异当成「同名 tag→某分支」展示，起点对象不同、增删会误导。
 - 版本对比页与分支树同样必须**接入全局搜索**（`state.search`）：搜索时跨全量匹配、不截断、隐藏档位与「加载更多」，与 Commit 页口径一致。
-- 二进制扩展名见 `export.BINARY_EXT`；单文件正文默认上限 400KB；图片下载上限 2MB（树内图与 PR/Issue/Release 正文外链图共用）。正文外链图落在 `assets/externals/`，URL→本地路径映射写在 `meta.image_map`。调整这些限制时同步更新 README 与 ARCHITECTURE。
+- 二进制扩展名见 `export.BINARY_EXT`；单文件正文默认上限 400KB；图片下载上限 2MB（树内图与 PR/Issue/Release 正文外链图共用）。**「超过大小上限」是确定性失败**（`fetch_image_bytes` 用 `_is_size_limit_error()` 判定后立刻上抛，不重试）：同一个 URL 再拉三次长度还是那个长度，重试只会白等 1s+2s 并把次数耗在改不了的结果上；网络类失败仍要重试满 3 次。正文外链图落在 `assets/externals/`，URL→本地路径映射写在 `meta.image_map`。调整这些限制时同步更新 README 与 ARCHITECTURE。
 - 查看器 XSS 边界：所有从 GitHub 拉取的 HTML/文本在渲染前必须 `esc()`、经受控的 `processRichHtml()`、或对 `href`/`src` 用 `safeUrl()` 判定后再拼装；禁止把未转义的 API 字段直接 `innerHTML`。**正文里的原始 HTML 一律先过 `sanitizeHtml()` 白名单**（`viewer/js/app.js` 顶部）：只保留排版类标签与安全属性，丢弃全部 `on*` 事件属性、`style` 属性，以及 `javascript:` / `vbscript:` / `data:` / `blob:` / `file:` 协议。`SAFE_ATTRS` **不含 `id` / `name`**（正文节点不得冒用页面自身控件的标识）。新增可渲染标签或属性时必须同时加进 `SAFE_TAGS` / `SAFE_ATTRS` 白名单，**禁止**退回「黑名单只删 script/iframe」的写法。**markdown 链接（`mdInline()` 的 markdown / autolink / 裸 URL 三条路径）统一走 `mdLink()` 出口并过 `safeUrl()`**，不合法时不生成 `<a>`、只留已转义文本——`esc()` 只转义 `& < > "`，挡不住 `javascript:` 等协议。右键开图等 `window.open` 出口同样必须校验协议（只放行 http(s)/file）。`labelHtml()` 的颜色值会直接拼进 `style` 且**不经** `sanitizeHtml()`，必须校验 `^[0-9a-fA-F]{6}$`。
 - 版本对比（`renderCompare`）用**可达集合差**（`reachableSet` 沿 `parents` 回溯 + `compareResult` 求集合差），**禁止退回按 `commits.js` 数组下标切片**——分支独有提交不在 `commits.js` 里，切片只能近似主干、对分支完全错误。文件差异**只显示导出时预计算好的**（`branches[].compare` / `releases[].compare`），且**方向相反时故意不展示**（增删对调会误导）；改这里时不要"顺手"把反向也算上。
 

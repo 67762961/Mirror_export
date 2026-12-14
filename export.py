@@ -703,9 +703,15 @@ def _rate_limit_wait(headers) -> float | None:
 
     remaining = _header_get(headers, "X-RateLimit-Remaining")
     if remaining.strip() == "0":
-        reset = _header_get(headers, "X-RateLimit-Reset")
+        reset = _header_get(headers, "X-RateLimit-Reset").strip()
+        # Reset 缺失 / 为空时不能算 `int(0) - now + 1`：那是个很大的负数，
+        # 下面的 `wait > 0` 直接跳过、返回 1.0，等于「配额已用尽却只等 1 秒
+        # 就继续硬打」，下一次请求必然又是 403，把重试次数白白耗光。
+        # 与 http_get 成功路径同口径：没给时间就按官方第三段等 60s。
+        if not reset:
+            return 60.0
         try:
-            wait = int(reset or 0) - int(time.time()) + 1
+            wait = int(reset) - int(time.time()) + 1
         except (TypeError, ValueError):
             return 60.0
         return max(1.0, float(wait)) if wait > 0 else 1.0
@@ -1200,6 +1206,10 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
         if not batch:
             break
         if not isinstance(batch, list):
+            # 与 `paginate` 对齐：非 list 响应（单对象）也要收下再停。
+            # 旧实现直接 break，那条数据被静默丢弃——调用方拿到的是「翻页
+            # 正常结束」，完全看不出少了一条。
+            items.append(batch)
             break
         for it in batch:
             if skip is not None and skip(it):
@@ -1923,6 +1933,16 @@ def body_image_rel(url: str, ext: str) -> str:
     return f"externals/{h}{ext}"
 
 
+def _is_size_limit_error(err: BaseException) -> bool:
+    """是不是「图片超过大小上限」这种确定性失败。
+
+    为什么不用异常类型：上限是在 `_fetch_image_once` 里 `raise RuntimeError(...)`
+    抛的，与「网络失败」同一个类型；按消息判定虽然不优雅，但比引入新异常类型
+    去改 `_fetch_image_once` 的两处 raise 更小、更不容易漏改调用方。
+    """
+    return isinstance(err, RuntimeError) and "超过大小上限" in str(err)
+
+
 def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -> tuple[bytes, str]:
     """下载图片字节；仅 GitHub 系域名带 Token（URL 已含 jwt 时不附带）。
 
@@ -1952,6 +1972,11 @@ def fetch_image_bytes(url: str, token: str, max_bytes: int, timeout: int = 30) -
                 continue
             raise
         except Exception as e:
+            # 「超过大小上限」是**确定性失败**：同一个 URL 再拉三次，长度还是那个长度，
+            # 重试只会白等 1s + 2s 并把重试次数耗在一个改不了的结果上。
+            # 直接上抛，由调用方记一条 [warn] 跳过该图。
+            if _is_size_limit_error(e):
+                raise
             if attempt < 2:
                 _sleep(1.0 * (attempt + 1))
                 last_err = e
