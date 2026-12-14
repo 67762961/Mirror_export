@@ -3361,6 +3361,7 @@ def export(args) -> Path:
     text_count = 0     # 本轮**新下载**的文本数（仅用于日志 / file_stats）
     text_done = 0      # 本轮**已处理**的文本数（成功 / 失败 / 复用都计入，作为进度分子）
     text_reuse = 0
+    text_failed = 0    # 抓取失败的文本数（与「主动跳过」分开记）
     skipped = 0
     # --- 文件内容（并行） ---
     #
@@ -3422,13 +3423,17 @@ def export(args) -> Path:
 
         def _on_text(_idx, t, raw):
             path = t.get("path") or ""
-            nonlocal text_done, text_count, skipped
+            nonlocal text_done, text_count, text_failed
             if raw is not None:
                 text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
                 fetched_text[path] = text
                 text_count += 1
             else:
-                skipped += 1
+                # 「抓失败」与「主动跳过」是两件事：前者是缺陷、后者是用户的
+                # 选择。旧实现把两者记进同一个 skipped，导出报告里看不出
+                # 「有 12 个文件没下下来」和「用户没开 --include-contents」的
+                # 区别，失败被静默吞掉。
+                text_failed += 1
             # 失败也计入进度分子：否则该阶段（权重最高）会零上报、进度条停住
             text_done += 1
             if t_text("文件内容", text_done, len(text_targets)):
@@ -3439,7 +3444,7 @@ def export(args) -> Path:
                      on_done=_on_text)
         contents.update(fetched_text)
 
-    # 3) 统计被跳过的（二进制 / 超上限）
+    # 3) 统计被跳过的（二进制 / 超上限 / 未开 --include-contents）
     for t in tree_kept:
         path = t.get("path") or ""
         if t.get("type") != "blob":
@@ -3449,13 +3454,18 @@ def export(args) -> Path:
             skipped += 1
 
     files_meta.sort(key=lambda x: x["path"])
-    log(f"  文件树: {len(files_meta)} 项, 新下文本 {text_count}, 缓存复用 {text_reuse}, 跳过 {skipped}, truncated={truncated}")
+    log(f"  文件树: {len(files_meta)} 项, 新下文本 {text_count}, 缓存复用 {text_reuse}, "
+        f"跳过 {skipped}, 失败 {text_failed}, truncated={truncated}")
 
     meta["file_stats"] = {
         "total": len(files_meta),
         "contents": text_count,
         "contents_reused": text_reuse,
-        "skipped": skipped,
+        # skipped 保留为「失败 + 主动跳过」的和，老消费方语义不变；
+        # 新增两项把两者分开，报告里能区分「没开选项」与「下载失败」。
+        "skipped": skipped + text_failed,
+        "contents_skipped": skipped,
+        "contents_failed": text_failed,
         "tree_truncated": truncated,
         # branches 段稍后填充；先给默认值，保证 --no-branches 时字段仍存在
         "branches": 0,
