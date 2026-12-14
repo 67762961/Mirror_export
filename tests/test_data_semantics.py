@@ -81,6 +81,42 @@ class PaginatedTruncationTest(unittest.TestCase):
         self.assertIs(type(r[10:20]), list)
         self.assertFalse(hasattr(r[10:20], "truncated"))
 
+    def test_exact_limit_but_naturally_ended_is_not_truncated(self):
+        """上游正好等于上限、且本页不满 100 条 → 已经到底，不许报「可能还有更多」。"""
+        def fake(url, token, *a, **k):
+            return ([{"n": i} for i in range(40)], {})
+        ex.http_get = fake
+        r = ex.paginate("https://api.github.com/x", "t", 40, "t")
+        self.assertEqual(len(r), 40)
+        self.assertFalse(r.truncated, "正好 40 条且本页不满 100 时不该判截断")
+
+    def test_exact_limit_with_full_page_stays_truncated(self):
+        """正好 100 条且本页满 100：没问过下一页，只能算「可能还有更多」。"""
+        def fake(url, token, *a, **k):
+            return ([{"n": i} for i in range(100)], {}) if url.endswith("page=1") else ([], {})
+        ex.http_get = fake
+        r = ex.paginate("https://api.github.com/x", "t", 100, "t")
+        self.assertEqual(len(r), 100)
+        self.assertTrue(r.truncated, "满页退出时信息不足，必须保守地标截断")
+
+    def test_capped_is_recorded_separately(self):
+        """10000 条保护上限与 --max-* 截断是两件事，标记必须分开。"""
+        def fake(url, token, *a, **k):
+            return ([{"n": i} for i in range(100)], {})
+        ex.http_get = fake
+        r = ex.paginate("https://api.github.com/x", "t", 0, "t")
+        self.assertTrue(r.capped, "翻到 10000 条保护上限时 capped 必须为真")
+        self.assertFalse(r.truncated, "capped 不该被当成 --max-* 截断")
+
+    def test_skipping_exact_limit_naturally_ended(self):
+        """paginate_skipping 同样按事实判定：正好凑满且是最后一页不算截断。"""
+        def fake(url, token, *a, **k):
+            return ([{"n": i} for i in range(10)], {}) if url.endswith("page=1") else ([], {})
+        ex.http_get = fake
+        r = ex.paginate_skipping("https://api.github.com/x", "t", 10, "t")
+        self.assertEqual(len(r), 10)
+        self.assertFalse(r.truncated)
+
     def test_rewrap_carries_truncation_flags(self):
         """过滤一次不能把截断标记过滤掉（issues 那段就是这么丢的）。"""
         self._fake_pages()

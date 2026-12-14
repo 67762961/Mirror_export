@@ -1203,38 +1203,50 @@ def rewrap_paginated(items, source) -> "Paginated":
 
 
 def paginate(url: str, token: str | None, max_items: int, label: str):
-    """max_items<=0 或 None → 一直翻页直到没有数据。"""
+    """max_items<=0 或 None → 一直翻页直到没有数据。
+
+    截断标记按**事实**判定，不按 ``len(items) >= max_items`` 猜：上游条目数正好
+    等于上限、且循环因「本页不满 100 条」正常退出时，其实是已经到底了，
+    长度比较会假阳性（把「知道」说成「不知道」）。因此用 ``ended_naturally``
+    记录「循环是因为没有更多数据才退出的」，只有「撞上 max_items 被迫停下」
+    才算截断。
+    """
     unlimited = max_items is None or int(max_items) <= 0
     items = []
     page = 1
     capped = False
+    ended_naturally = False
     sep = "&" if "?" in url else "?"
     while unlimited or len(items) < max_items:
         check_cancel()   # 每翻一页检查一次（http_get 内也有，这里是翻页粒度的显式契约）
         u = f"{url}{sep}per_page=100&page={page}"
         batch, _ = http_get(u, token)
         if not batch:
+            ended_naturally = True
             break
         if not isinstance(batch, list):
             items.append(batch)
+            ended_naturally = True
             break
         items.extend(batch)
         log(f"  {label}: 已获取 {len(items)}")
         if len(batch) < 100:
+            ended_naturally = True
             break
         page += 1
         # 防御：单次最多 10000 条，避免异常翻页
         if page > 100:
             log(f"  [warn] {label}: 已达 10000 条保护上限，停止翻页")
             capped = True
+            ended_naturally = True   # 是「翻不动了」，不是「撞上 --max-* 上限」
             break
     if unlimited:
         return Paginated(items, capped=capped)
-    # 每页进 100 条，items 会越过 max_items（max_items=80 时实际是 100），
-    # 所以用 >= 表达「撞上了上限」。宁可多标不可漏标：漏标会让用户
-    # 把截断后的结果当成完整数据。
-    return Paginated(items[:max_items], truncated=(len(items) >= max_items), capped=capped)
-    return items[:max_items]
+    # 每页进 100 条，items 会越过 max_items（max_items=80 时实际是 100）。
+    # 只有「因为凑够条数才退出」才算截断；capped 那支已经标记过 ended_naturally。
+    return Paginated(items[:max_items],
+                     truncated=not ended_naturally,
+                     capped=capped)
 
 
 def paginate_skipping(url: str, token: str | None, max_items: int, label: str, skip=None):
@@ -1251,36 +1263,49 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
     items = []
     page = 1
     capped = False
+    ended_naturally = False
     sep = "&" if "?" in url else "?"
     while True:
         check_cancel()   # 同上：翻页粒度
         u = f"{url}{sep}per_page=100&page={page}"
         batch, _ = http_get(u, token)
         if not batch:
+            ended_naturally = True
             break
         if not isinstance(batch, list):
             # 与 `paginate` 对齐：非 list 响应（单对象）也要收下再停。
             # 旧实现直接 break，那条数据被静默丢弃——调用方拿到的是「翻页
             # 正常结束」，完全看不出少了一条。
             items.append(batch)
+            ended_naturally = True
             break
-        for it in batch:
+        last_page = len(batch) < 100
+        for idx, it in enumerate(batch):
             if skip is not None and skip(it):
                 continue
             items.append(it)
             if not unlimited and len(items) >= max_items:
+                # 撞上上限 → 真截断。但若恰好凑满在本页最后一条、且本页不满
+                # 100 条（已经是最后一页），那其实是「正好到底」，不算截断。
+                if last_page and idx == len(batch) - 1:
+                    ended_naturally = True
+                    break
                 # 提前返回只可能是撞上了上限（unlimited 时不会进这个分支）
                 return Paginated(items, truncated=True)
         log(f"  {label}: 已获取 {len(items)}（原始 {page} 页）")
-        if len(batch) < 100:
+        if ended_naturally or last_page:
+            ended_naturally = True
             break
         page += 1
         # 防御：单次最多 10000 条，避免异常翻页
         if page > 100:
             log(f"  [warn] {label}: 已达 10000 条保护上限，停止翻页")
             capped = True
+            ended_naturally = True   # 是「翻不动了」，不是「撞上 --max-* 上限」
             break
-    return Paginated(items, truncated=(not unlimited and len(items) >= max_items), capped=capped)
+    return Paginated(items,
+                     truncated=(not unlimited and not ended_naturally),
+                     capped=capped)
 
 
 def slim_user(u: dict | None) -> dict:
@@ -3678,6 +3703,19 @@ def export(args) -> Path:
     if any(meta["paginate_truncated"].values()):
         _t = [k for k, v in meta["paginate_truncated"].items() if v]
         log(f"  [warn] 以下列表已达 --max-* 上限，可能还有更多: {', '.join(_t)}")
+    # 与截断标记并列，但成因完全不同：capped 表示「翻到了 10000 条保护上限」，
+    # 与 --max-* 无关（无限模式下也会发生）。以前它只打一行 [warn]，meta 里
+    # 查不到，事后无法判断「这个包到底是不是被 10000 条截断过」。
+    meta["paginate_capped"] = {
+        "prs": bool(getattr(raw_prs, "capped", False)),
+        "issues": bool(getattr(raw_issues_all, "capped", False)),
+        "tags": bool(getattr(raw_tags, "capped", False)),
+        "releases": bool(getattr(raw_releases, "capped", False)),
+        "commits": bool(getattr(raw_commits, "capped", False)),
+    }
+    if any(meta["paginate_capped"].values()):
+        _c = [k for k, v in meta["paginate_capped"].items() if v]
+        log(f"  [warn] 以下列表已达 10000 条保护上限，数据被硬截断: {', '.join(_c)}")
 
     # --- download images (增量按 blob sha) + 正文外链图片 ---
     tree_image_paths = [
