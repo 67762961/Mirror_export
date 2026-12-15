@@ -937,6 +937,15 @@ window.GH_DATA=window.GH_DATA||{};window.GH_DATA.<name>=<compact-json>;
 > 条数覆盖成偏小值。判据只看 `Paginated.truncated`，不看 `len(items) >= max_items`
 > ——后者在「上游正好这么多条」时会假阳性。
 >
+> **Issue 侧的两手都看**：`issues.js` 的 `comments_truncated` 由
+> `issue_comments_truncated()` 算 = 分页标记（`Paginated.truncated`，撞 200 上限）+
+> 上游给的评论总数（`item.comments` > 本地抓到的条数）；PR 侧只看分页标记——
+> `/pulls/{n}/comments` 没有可靠的计数可比。
+>
+> **`paginate_skipping()` 的 `truncated` 同样按事实判定**：页内有被 `skip()`
+> 丢弃的 PR 时，该页占名额，不能用「本页不满 100」推出过滤后已到底；记录
+> `skipped_here`，只有无过滤且自然到底才算未截断。
+>
 > **`paginate()` 的 `truncated` 按事实判定**：循环里用 `ended_naturally` 记录「是因为
 > 没有更多数据才退出」（空批 / 非 list / 本页不满 100 条 / 撞到 10000 条保护上限），
 > 只有「凑够 `max_items` 被迫停下」才算截断；满页退出时信息不足，保守标截断。

@@ -256,6 +256,26 @@ class PrTruncationFlagsTest(unittest.TestCase):
         self.assertFalse(any(f.values()))
 
 
+class IssueCommentsTruncatedTest(unittest.TestCase):
+    """Issue 评论截断：分页标记与上游计数两手都看，PR 侧只看分页标记。"""
+
+    def test_paginated_flag_alone_marks_truncated(self):
+        raw = ex.Paginated([{} for _ in range(3)], truncated=True)
+        self.assertTrue(ex.issue_comments_truncated(True, raw, 3, 3))
+
+    def test_upstream_total_larger_than_local_marks_truncated(self):
+        raw = ex.Paginated([{}, {}], truncated=False)
+        self.assertTrue(ex.issue_comments_truncated(True, raw, 5, 2))
+
+    def test_matching_counts_and_no_flag_is_not_truncated(self):
+        raw = ex.Paginated([{}, {}], truncated=False)
+        self.assertFalse(ex.issue_comments_truncated(True, raw, 2, 2))
+
+    def test_not_fetched_is_never_truncated(self):
+        raw = ex.Paginated([{}], truncated=True)
+        self.assertFalse(ex.issue_comments_truncated(False, raw, 5, 1))
+
+
 class ReleaseCompareReuseTest(unittest.TestCase):
     """release compare 的复用判据（#5：未知 head_sha 不许每轮重拉）。"""
 

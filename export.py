@@ -1418,6 +1418,21 @@ def pr_truncation_flags(files_fetched: bool, raw_files, comments_fetched: bool,
     }
 
 
+def issue_comments_truncated(comments_fetched, raw_comments,
+                             upstream_total, local_count) -> bool:
+    """Issue 评论是否被 200 条上限截断（纯函数，单测直接覆盖）。
+
+    两手都看：分页标记（Paginated.truncated，撞 200 上限）+ 上游给的评论总数
+    （总数 > 本地抓到的条数也是被截断）。PR 侧只看分页标记——
+    /pulls/{n}/comments 的列表接口没有可靠的计数可比。
+    没抓过（comments_fetched 为假）时一律 False：那时不是「截断」，是「未知」。
+    """
+    if not comments_fetched:
+        return False
+    return bool(getattr(raw_comments, "truncated", False)
+                or (upstream_total or 0) > local_count)
+
+
 def backfill_pr_stats(entry: dict) -> dict:
     """用已抓到的 files[] / commits_list 回填 PR 统计量（零额外请求）。
 
@@ -3443,6 +3458,7 @@ def export(args) -> Path:
             continue
         comments = []
         comments_fetched = False
+        raw_c = None
         if (item.get("comments") or 0) > 0:
             if not args.skip_details:
                 try:
@@ -3465,10 +3481,11 @@ def export(args) -> Path:
             comments_fetched = True
         entry_issue = map_issue(item, comments)
         entry_issue["comments_fetched"] = comments_fetched
-        # Issue 侧能拿到上游给的评论总数，判据比 PR 侧精确：
-        # 总数 > 本地抓到的条数就是被 200 上限截断了。
-        entry_issue["comments_truncated"] = bool(
-            comments_fetched and (item.get("comments") or 0) > len(comments)
+        # Issue 侧两手都看：分页标记（Paginated.truncated，撞 200 上限）+ 上游
+        # 给的评论总数（总数 > 本地抓到的条数也是被 200 上限截断）。PR 侧只看
+        # 分页标记——/pulls/{n}/comments 的列表接口没有可靠的计数可比。
+        entry_issue["comments_truncated"] = issue_comments_truncated(
+            comments_fetched, raw_c, item.get("comments"), len(comments)
         )
         issues.append(entry_issue)
         # 继承缓存里的 closed_by_pr（避免每次重查 timeline）
