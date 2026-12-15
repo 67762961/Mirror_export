@@ -117,6 +117,18 @@ class PaginatedTruncationTest(unittest.TestCase):
         self.assertEqual(len(r), 10)
         self.assertFalse(r.truncated)
 
+    def test_skipping_filtered_full_issue_limit_is_truncated(self):
+        """本页有被 skip 的 PR 时，「本页不满 100」不能推出过滤后也到底了。"""
+        def fake(url, token, *a, **k):
+            if not url.endswith("page=1"):
+                return [], {}
+            return ([{"n": i, "is_pr": i < 20} for i in range(60)], {})
+        ex.http_get = fake
+        r = ex.paginate_skipping("https://api.github.com/x", "t", 40, "t",
+                                 skip=lambda it: it["is_pr"])
+        self.assertEqual(len(r), 40)
+        self.assertTrue(r.truncated, "页内被 skip 的 PR 占名额，撞满上限必须标截断")
+
     def test_rewrap_carries_truncation_flags(self):
         """过滤一次不能把截断标记过滤掉（issues 那段就是这么丢的）。"""
         self._fake_pages()

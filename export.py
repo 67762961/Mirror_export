@@ -1291,20 +1291,25 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
             ended_naturally = True
             break
         last_page = len(batch) < 100
+        skipped_here = 0
         for idx, it in enumerate(batch):
             if skip is not None and skip(it):
+                skipped_here += 1
                 continue
             items.append(it)
             if not unlimited and len(items) >= max_items:
                 # 撞上上限 → 真截断。但若恰好凑满在本页最后一条、且本页不满
-                # 100 条（已经是最后一页），那其实是「正好到底」，不算截断。
-                if last_page and idx == len(batch) - 1:
+                # 100 条、且本页没有被 skip 的条目（已经是最后一页），那才是
+                # 「正好到底」，不算截断。只要本页有被 skip 的 PR，就不能由
+                # 「本页不满 100」推出「后面没有更多 issue」——过滤会吃掉页内
+                # 名额，只剩一半 issue 的满页之后仍可能有下一页。
+                if last_page and idx == len(batch) - 1 and skipped_here == 0:
                     ended_naturally = True
                     break
                 # 提前返回只可能是撞上了上限（unlimited 时不会进这个分支）
                 return Paginated(items, truncated=True)
         log(f"  {label}: 已获取 {len(items)}（原始 {page} 页）")
-        if ended_naturally or last_page:
+        if ended_naturally or (last_page and skipped_here == 0):
             ended_naturally = True
             break
         page += 1
