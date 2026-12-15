@@ -180,14 +180,14 @@ class PrStatsBackfillTest(unittest.TestCase):
             {"additions": 10, "deletions": 2},
             {"additions": 5, "deletions": 3},
         ]
-        ex.backfill_pr_stats(entry)
+        entry = ex.backfill_pr_stats(entry)
         self.assertEqual(entry["changed_files"], 2)
         self.assertEqual(entry["additions"], 15)
         self.assertEqual(entry["deletions"], 5)
 
     def test_backfill_without_files_keeps_none(self):
         entry = self._pr()
-        ex.backfill_pr_stats(entry)
+        entry = ex.backfill_pr_stats(entry)
         self.assertIsNone(entry["additions"], "没抓到 files 时不许写 0")
         self.assertIsNone(entry["changed_files"])
 
@@ -195,19 +195,33 @@ class PrStatsBackfillTest(unittest.TestCase):
         entry = self._pr()
         entry["pr_commits_fetched"] = True
         entry["commits_list"] = [{"sha": "a"}, {"sha": "b"}]
-        ex.backfill_pr_stats(entry)
+        entry = ex.backfill_pr_stats(entry)
         self.assertEqual(entry["commits"], 2)
 
-    def test_backfill_returns_same_dict(self):
-        """原地修改：调用方既传新 entry 也传复用的 old，不能换对象。"""
+    def test_backfill_returns_new_dict_without_mutating_input(self):
+        """复用路径传进来的 old 是 prev_prs 缓存对象，不能被原地改。"""
         entry = self._pr()
-        self.assertIs(ex.backfill_pr_stats(entry), entry)
+        entry["files_fetched"] = True
+        entry["files"] = [{"additions": 1, "deletions": 2}]
+        out = ex.backfill_pr_stats(entry)
+        self.assertIsNot(out, entry)
+        self.assertEqual(out["additions"], 1)
+        self.assertIsNone(entry["additions"], "不得污染读盘缓存对象")
+
+    def test_backfill_changed_files_ignores_non_dict_entries(self):
+        """changed_files 与求和同口径：只计 dict 项。"""
+        entry = self._pr()
+        entry["files_fetched"] = True
+        entry["files"] = [{"additions": 3, "deletions": 1}, "dirty"]
+        out = ex.backfill_pr_stats(entry)
+        self.assertEqual(out["changed_files"], 1)
+        self.assertEqual(out["additions"], 3)
 
     def test_old_package_without_marker_still_backfills(self):
         """老包没有 pr_commits_fetched，但 commits_list 非空，仍应回填。"""
         entry = self._pr()
         entry["commits_list"] = [{"sha": "a"}]
-        ex.backfill_pr_stats(entry)
+        entry = ex.backfill_pr_stats(entry)
         self.assertEqual(entry["commits"], 1)
 
 

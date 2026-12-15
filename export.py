@@ -1435,18 +1435,24 @@ def backfill_pr_stats(entry: dict) -> dict:
     复用判据认成已抓（于是命中缓存、不再重抓），却被这里认成没抓（于是跳过
     回填）——统计量就永远补不上，而 PR.md 承诺的是「老包就地补齐即可」。
 
-    原地修改并返回同一个 dict：调用方既有「新抓的 entry」也有「复用的 old」，
-    两者都只需就地补齐，不需要拷贝（prev_prs 是读盘缓存、无第二处消费者）。
+    **返回新 dict，不原地改传入对象**：复用路径传进来的 ``old`` 是
+    ``prev_prs`` 里的缓存对象，原地写字段会污染读盘缓存对象（其它引用会看到
+    被改过的值）；拷贝一份再补齐，调用方用返回值即可。
+
+    ``changed_files`` 与求和同一口径（只计 dict 项）：上游若混进脏数据，
+    计数与求和不能一个算一个不算。
     """
-    files = entry.get("files")
-    if pr_files_done(entry) and isinstance(files, list):
-        entry["changed_files"] = len(files)
-        entry["additions"] = sum(int(f.get("additions") or 0) for f in files if isinstance(f, dict))
-        entry["deletions"] = sum(int(f.get("deletions") or 0) for f in files if isinstance(f, dict))
-    commits_list = entry.get("commits_list")
-    if pr_commits_done(entry) and isinstance(commits_list, list):
-        entry["commits"] = len(commits_list)
-    return entry
+    out = dict(entry)
+    files = out.get("files")
+    if pr_files_done(out) and isinstance(files, list):
+        valid = [f for f in files if isinstance(f, dict)]
+        out["changed_files"] = len(valid)
+        out["additions"] = sum(int(f.get("additions") or 0) for f in valid)
+        out["deletions"] = sum(int(f.get("deletions") or 0) for f in valid)
+    commits_list = out.get("commits_list")
+    if pr_commits_done(out) and isinstance(commits_list, list):
+        out["commits"] = len(commits_list)
+    return out
 
 
 def map_issue(item: dict, comments: list | None = None) -> dict:
@@ -3354,7 +3360,7 @@ def export(args) -> Path:
         # 但用户至少该知道「这个 PR 的对话被截断了」。查看器据此显示 200+。
         # 判据见 pr_truncation_flags()：只认 paginate 的 truncated，不按 len() 重算。
         # 统计量回填必须排在 commits_list 落定之后，否则拿不到提交条数
-        backfill_pr_stats(entry)
+        entry = backfill_pr_stats(entry)
         prs.append(entry)
     prs.sort(key=lambda p: (p.get("number") or 0), reverse=True)
     log(f"  PRs: {len(prs)}（详情新拉 {n_pr_fetch}, 缓存复用 {n_pr_reuse}）")
