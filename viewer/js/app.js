@@ -1264,7 +1264,7 @@
             <span>${esc((pr.user && pr.user.login) || "unknown")}</span>
             <span>更新于 ${esc(fmtDate(pr.updated_at))}</span>
             <span class="mono">${esc(pr.base && pr.base.ref)} ← ${esc(pr.head && pr.head.ref)}</span>
-            ${pr.changed_files ? `<span>${pr.changed_files} 文件</span>` : ""}
+            ${pr.changed_files ? `<span>${pr.changed_files}${pr.files_truncated ? "+" : ""} 文件</span>` : ""}
             <span class="stat-add">+${pr.additions || 0}</span>
             <span class="stat-del">-${pr.deletions || 0}</span>
             ${labelHtml(pr.labels)}
@@ -1283,7 +1283,7 @@
             <span class="pill ${issue.state === "open" ? "pill-green" : "pill-red"}">${issueStateText(issue)}</span>
             <span>${esc((issue.user && issue.user.login) || "unknown")}</span>
             <span>更新于 ${esc(fmtDate(issue.updated_at))}</span>
-            <span>${issue.comments || 0} 评论</span>
+            <span>${issue.comments_truncated ? "200+" : (issue.comments || 0)} 评论</span>
             ${labelHtml(issue.labels)}
           </div>
         </div>
@@ -1708,8 +1708,8 @@
           <div class="detail-meta">
             <span class="pill ${pr.merged ? "pill-purple" : pr.state === "open" ? "pill-green" : "pill-red"}">${prStateText(pr)}</span>
             <span>${esc((pr.user && pr.user.login) || "")} 于 ${esc(fmtDate(pr.created_at))} 创建</span>
-            · <span>${pr.comments || 0} 条对话</span>
-            · <span>${files.length} 个变更文件</span>
+            · <span>${pr.comments_truncated ? "200+" : (pr.comments || 0)} 条对话</span>
+            · <span>${files.length}${pr.files_truncated ? "+" : ""} 个变更文件</span>
             · <span class="stat-add">+${pr.additions || 0}</span> <span class="stat-del">-${pr.deletions || 0}</span>
           </div>
         </div>
@@ -2052,6 +2052,9 @@
           </div>
         </div>` : ""}
       <h2 class="h2">Commits (${cmp.total_commits != null ? cmp.total_commits : commits.length})</h2>
+      ${cmp.truncated
+        ? `<p class="muted small" style="margin-top:0">提交列表已截断，仅显示最近 ${commits.length} / ${cmp.total_commits != null ? cmp.total_commits : "?"} 条</p>`
+        : ""}
       ${cmp.error ? `<div class="warn-box">对比失败：${esc(cmp.error)}</div>` : ""}
       <div class="list" style="margin-bottom:18px">
         ${commits.length
@@ -2070,6 +2073,7 @@
           : `<div class="empty">无 commit 对比数据${cmp.base ? "" : "（可能是首个 Release，无上一 tag）"}</div>`}
       </div>
       <h2 class="h2">文件变更 (${files.length})</h2>
+      ${cmp.files_truncated ? `<p class="muted small" style="margin-top:0">文件列表已截断，仅显示前 ${files.length} 个</p>` : ""}
       ${files.length
         ? files.map(fileDiffHtml).join("")
         : `<div class="empty">无文件变更或未导出 diff</div>`}

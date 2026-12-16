@@ -79,6 +79,8 @@ class PrReuseOkTest(unittest.TestCase):
             "files_fetched": True,
             "files": [{"filename": "a.py"}],
             "pr_comments_fetched": True,
+            "pr_commits_fetched": True,
+            "commits_list": [{"sha": "a"}],
             "issue_comments": [],
         }
         base.update(over)
@@ -122,6 +124,26 @@ class PrReuseOkTest(unittest.TestCase):
     def test_no_previous_entry_refetches(self):
         self.assertFalse(ex.pr_reuse_ok(None, {"updated_at": OLD_TS},
                                         incremental=True, skip_details=False))
+
+    def test_missing_commit_marker_with_empty_list_refetches(self):
+        """老包没有 pr_commits_fetched 且 commits_list 为空 → 判重拉。"""
+        old = self._old(commits_list=[])
+        old.pop("pr_commits_fetched")
+        self.assertFalse(ex.pr_reuse_ok(old, {"updated_at": OLD_TS},
+                                        incremental=True, skip_details=False))
+
+    def test_legacy_nonempty_commits_list_still_reuses(self):
+        """老包没标记但 commits_list 非空：确凿证据，允许复用（不自愈成重拉）。"""
+        old = self._old()
+        old.pop("pr_commits_fetched")
+        self.assertTrue(ex.pr_reuse_ok(old, {"updated_at": OLD_TS},
+                                       incremental=True, skip_details=False))
+
+    def test_marker_true_with_zero_commits_reuses(self):
+        """PR 确实只有 0 条提交（标记 True）→ 不许每轮重拉。"""
+        old = self._old(pr_commits_fetched=True, commits_list=[])
+        self.assertTrue(ex.pr_reuse_ok(old, {"updated_at": OLD_TS},
+                                       incremental=True, skip_details=False))
 
 
 class IssueReuseOkTest(unittest.TestCase):

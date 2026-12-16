@@ -60,6 +60,11 @@ CANCEL_SLICE = 0.2
 # release compare 单轮最多保留多少条 commit（与分支 compare 的裁剪口径保持独立可调）
 RELEASE_COMPARE_MAX_COMMITS = 100
 
+# release compare 单轮最多保留多少个变更文件。切片与「是否截断」必须用同一个
+# 常量：两处各写一个字面量 200 时，改了切片忘了判据，就会出现「显示 200 条
+# 却说不 truncated」或反过来的静默不一致。
+RELEASE_COMPARE_MAX_FILES = 200
+
 BINARY_EXT = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tif", ".tiff",
     ".pdf", ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz",
@@ -68,6 +73,15 @@ BINARY_EXT = {
     ".xlsx", ".xls", ".xlsm", ".docx", ".doc", ".pptx", ".ppt",
     ".ttf", ".otf", ".woff", ".woff2", ".eot",
     ".class", ".jar", ".pyc", ".pyo", ".o", ".a", ".lib",
+    # 数据 / 模型 / 音视频 / 其它二进制：漏一个就会按 UTF-8 读成乱码塞进
+    # contents，既浪费配额又让查看器显示一屏替换符。这里只追加、不重排、不删。
+    ".parquet", ".feather", ".arrow", ".orc", ".avro", ".h5", ".hdf5",
+    ".npy", ".npz", ".pkl", ".pickle", ".joblib", ".onnx", ".pt", ".pth",
+    ".ckpt", ".safetensors", ".pb", ".tflite", ".msgpack", ".sqlite",
+    ".sqlite3", ".db", ".mdb", ".iso", ".img", ".dmg", ".msi", ".deb",
+    ".rpm", ".apk", ".aab", ".ipa", ".wasm", ".flac", ".aac", ".ogg",
+    ".opus", ".m4a", ".mkv", ".flv", ".m4v", ".webm", ".psd", ".ai",
+    ".eps", ".sketch", ".blend", ".fbx", ".obj", ".stl", ".glb", ".gltf",
 }
 
 SKIP_DIR_PREFIX = (".git/", "node_modules/", ".venv/", "__pycache__/")
@@ -862,6 +876,11 @@ _STAGE_DECLARED = {"max_idx": 0}
 _SEEN_STAGES: set = set()
 # 单调保护：全局百分比只增不减，阶段切换时不会倒退
 _LAST_OVERALL = {"value": 0}
+# 本轮资产索引写盘失败次数。`save_asset_index()` 内部已经打过 [warn]，
+# 但那条日志滚过去就没了；调用点（两个 finally）拿不到 meta，所以在模块级
+# 计数，由 export() 收尾时写进 file_stats。索引写不进去意味着下一轮要重下
+# 全部图片（几百次请求），这个代价必须能在报告里查到，而不是只留在日志里。
+_INDEX_SAVE_FAILED = {"n": 0}
 
 
 def _mark_stage(stage: str) -> None:
@@ -886,6 +905,7 @@ def reset_progress() -> None:
     _SEEN_STAGES.clear()
     _STAGE_DECLARED["max_idx"] = 0
     _LAST_OVERALL["value"] = 0
+    _INDEX_SAVE_FAILED["n"] = 0
 
 
 def progress(stage: str, done: int, total: int, note: str = "") -> None:
@@ -1156,33 +1176,88 @@ def http_get(url: str, token: str | None, accept: str = "application/vnd.github+
     )
 
 
+class Paginated(list):
+    """``paginate`` / ``paginate_skipping`` 的返回容器：仍是 list，额外带截断元信息。
+
+    为什么是 list 子类而不是 (items, meta) 二元组或 dict：
+    10 处调用点全都按 list 用（切片、``len()``、``for``、直接赋给字段），
+    改返回类型会大面积污染调用方与测试；子类让这些用法零改动。
+
+    **切片会退化成普通 list**（``list.__getitem__`` 返回 list），所以任何
+    需要保留标记的地方都必须显式构造 Paginated，不能先切再返回。
+
+    · ``truncated``：撞上了 ``max_items`` 上限，上游**可能**还有更多；
+    · ``capped``：撞上了 10000 条防御上限（比 truncated 更严重，说明分页失控）。
+    """
+
+    def __init__(self, items=(), truncated: bool = False, capped: bool = False):
+        super().__init__(items)
+        self.truncated = truncated
+        self.capped = capped
+
+
+def rewrap_paginated(items, source) -> "Paginated":
+    """用新的条目序列重建 ``Paginated``，并**原样搬运** ``source`` 的截断标记。
+
+    用途：调用方需要对 paginate 的结果再过滤/裁剪一次（例如 issues 防御性剔除
+    PR）。``list`` 的切片与列表推导都会退化成普通 list、把标记丢掉，而
+    ``meta["paginate_truncated"]`` 靠 ``getattr(..., "truncated")`` 取值——
+    丢标记就等于「撞上上限」这件事永远报不出来。
+
+    标记只从 ``source`` 抄，不在过滤结果上重算：过滤不会改变「上游是否还有更多」。
+    """
+    return Paginated(
+        items,
+        truncated=bool(getattr(source, "truncated", False)),
+        capped=bool(getattr(source, "capped", False)),
+    )
+
+
 def paginate(url: str, token: str | None, max_items: int, label: str):
-    """max_items<=0 或 None → 一直翻页直到没有数据。"""
+    """max_items<=0 或 None → 一直翻页直到没有数据。
+
+    截断标记按**事实**判定，不按 ``len(items) >= max_items`` 猜：上游条目数正好
+    等于上限、且循环因「本页不满 100 条」正常退出时，其实是已经到底了，
+    长度比较会假阳性（把「知道」说成「不知道」）。因此用 ``ended_naturally``
+    记录「循环是因为没有更多数据才退出的」，只有「撞上 max_items 被迫停下」
+    才算截断。
+    """
     unlimited = max_items is None or int(max_items) <= 0
     items = []
     page = 1
+    capped = False
+    ended_naturally = False
     sep = "&" if "?" in url else "?"
     while unlimited or len(items) < max_items:
         check_cancel()   # 每翻一页检查一次（http_get 内也有，这里是翻页粒度的显式契约）
         u = f"{url}{sep}per_page=100&page={page}"
         batch, _ = http_get(u, token)
         if not batch:
+            ended_naturally = True
             break
         if not isinstance(batch, list):
             items.append(batch)
+            ended_naturally = True
             break
         items.extend(batch)
         log(f"  {label}: 已获取 {len(items)}")
         if len(batch) < 100:
+            ended_naturally = True
             break
         page += 1
         # 防御：单次最多 10000 条，避免异常翻页
         if page > 100:
             log(f"  [warn] {label}: 已达 10000 条保护上限，停止翻页")
+            capped = True
+            ended_naturally = True   # 是「翻不动了」，不是「撞上 --max-* 上限」
             break
     if unlimited:
-        return items
-    return items[:max_items]
+        return Paginated(items, capped=capped)
+    # 每页进 100 条，items 会越过 max_items（max_items=80 时实际是 100）。
+    # 只有「因为凑够条数才退出」才算截断；capped 那支已经标记过 ended_naturally。
+    return Paginated(items[:max_items],
+                     truncated=not ended_naturally,
+                     capped=capped)
 
 
 def paginate_skipping(url: str, token: str | None, max_items: int, label: str, skip=None):
@@ -1198,34 +1273,55 @@ def paginate_skipping(url: str, token: str | None, max_items: int, label: str, s
     unlimited = max_items is None or int(max_items) <= 0
     items = []
     page = 1
+    capped = False
+    ended_naturally = False
     sep = "&" if "?" in url else "?"
     while True:
         check_cancel()   # 同上：翻页粒度
         u = f"{url}{sep}per_page=100&page={page}"
         batch, _ = http_get(u, token)
         if not batch:
+            ended_naturally = True
             break
         if not isinstance(batch, list):
             # 与 `paginate` 对齐：非 list 响应（单对象）也要收下再停。
             # 旧实现直接 break，那条数据被静默丢弃——调用方拿到的是「翻页
             # 正常结束」，完全看不出少了一条。
             items.append(batch)
+            ended_naturally = True
             break
-        for it in batch:
+        last_page = len(batch) < 100
+        skipped_here = 0
+        for idx, it in enumerate(batch):
             if skip is not None and skip(it):
+                skipped_here += 1
                 continue
             items.append(it)
             if not unlimited and len(items) >= max_items:
-                return items
+                # 撞上上限 → 真截断。但若恰好凑满在本页最后一条、且本页不满
+                # 100 条、且本页没有被 skip 的条目（已经是最后一页），那才是
+                # 「正好到底」，不算截断。只要本页有被 skip 的 PR，就不能由
+                # 「本页不满 100」推出「后面没有更多 issue」——过滤会吃掉页内
+                # 名额，只剩一半 issue 的满页之后仍可能有下一页。
+                if last_page and idx == len(batch) - 1 and skipped_here == 0:
+                    ended_naturally = True
+                    break
+                # 提前返回只可能是撞上了上限（unlimited 时不会进这个分支）
+                return Paginated(items, truncated=True)
         log(f"  {label}: 已获取 {len(items)}（原始 {page} 页）")
-        if len(batch) < 100:
+        if ended_naturally or (last_page and skipped_here == 0):
+            ended_naturally = True
             break
         page += 1
         # 防御：单次最多 10000 条，避免异常翻页
         if page > 100:
             log(f"  [warn] {label}: 已达 10000 条保护上限，停止翻页")
+            capped = True
+            ended_naturally = True   # 是「翻不动了」，不是「撞上 --max-* 上限」
             break
-    return items
+    return Paginated(items,
+                     truncated=(not unlimited and not ended_naturally),
+                     capped=capped)
 
 
 def slim_user(u: dict | None) -> dict:
@@ -1270,10 +1366,15 @@ def map_pr(item: dict, files: list | None = None, comments: list | None = None) 
         # 查看器用 `${pr.comments || 0}` 渲染，None 与 0 显示效果一致。
         "comments": item.get("comments"),
         "review_comments": item.get("review_comments"),
-        "commits": item.get("commits") or 0,
-        "changed_files": item.get("changed_files") or 0,
-        "additions": item.get("additions") or 0,
-        "deletions": item.get("deletions") or 0,
+        # 这四个统计量在 /pulls 列表端点里同样缺席（实测字段表只有
+        # additions/deletions 出现在 /pulls/{n} 单条详情里，列表项没有）。
+        # 写 `or 0` 等于「没问过就编数字」，会把所有 PR 显示成 +0 -0 0 文件。
+        # 一律写 None 表示未知，真实值由 backfill_pr_stats() 从已抓到的
+        # files[] / commits_list 回填，零额外请求。
+        "commits": item.get("commits"),
+        "changed_files": item.get("changed_files"),
+        "additions": item.get("additions"),
+        "deletions": item.get("deletions"),
         "body": item.get("body") or "",
         "html_url": item.get("html_url"),
         "head": {
@@ -1292,6 +1393,81 @@ def map_pr(item: dict, files: list | None = None, comments: list | None = None) 
         "files": files or [],
         "issue_comments": comments or [],
     }
+
+
+def pr_truncation_flags(files_fetched: bool, raw_files, comments_fetched: bool,
+                        raw_comments, raw_commits) -> dict:
+    """由 ``paginate`` 的返回值推导 PR 详情的三个截断标记（唯一实现）。
+
+    **判据只认 ``Paginated.truncated``，禁止用 ``len(x) >= 上限`` 重算**：
+    上游条目数正好等于上限且没有下一页时，长度比较会假阳性——把「已经知道
+    全了」说成「被截断了」，与本 PR 同一条纪律的反向违反。
+
+    三个标记的含义都是「本地拿到的是下界」：
+    · ``files_truncated``：撞 300 条上限，``changed_files`` / ``additions`` /
+      ``deletions`` 由 ``backfill_pr_stats`` 求和，同样是下界；
+    · ``commits_truncated``：撞 100 条上限，``commits`` 只是下界；
+    · ``comments_truncated``：撞 200 条上限，查看器显示 ``200+``。
+
+    没抓过（``*_fetched`` 为假）时一律 False：那时不是「截断」，是「未知」。
+    """
+    return {
+        "files_truncated": bool(files_fetched and getattr(raw_files, "truncated", False)),
+        "commits_truncated": bool(getattr(raw_commits, "truncated", False)),
+        "comments_truncated": bool(comments_fetched and getattr(raw_comments, "truncated", False)),
+    }
+
+
+def issue_comments_truncated(comments_fetched, raw_comments,
+                             upstream_total, local_count) -> bool:
+    """Issue 评论是否被 200 条上限截断（纯函数，单测直接覆盖）。
+
+    两手都看：分页标记（Paginated.truncated，撞 200 上限）+ 上游给的评论总数
+    （总数 > 本地抓到的条数也是被截断）。PR 侧只看分页标记——
+    /pulls/{n}/comments 的列表接口没有可靠的计数可比。
+    没抓过（comments_fetched 为假）时一律 False：那时不是「截断」，是「未知」。
+    """
+    if not comments_fetched:
+        return False
+    return bool(getattr(raw_comments, "truncated", False)
+                or (upstream_total or 0) > local_count)
+
+
+def backfill_pr_stats(entry: dict) -> dict:
+    """用已抓到的 files[] / commits_list 回填 PR 统计量（零额外请求）。
+
+    /pulls 列表端点不返回 additions / deletions / changed_files / commits，
+    map_pr 已把它们写成 None（未知）。但 PR 详情段本来就抓了 files[]（每个
+    文件自带 additions / deletions）和 commits_list，真实值一直在手里，只是
+    从来没写回去——查看器于是把所有 PR 显示成 +0 -0 0 文件。
+
+    · files 确实在手里（``pr_files_done``）→ 三个文件统计量按 files[] 求和/计数
+    · files 没抓到 → 保持 None（未知），不许写 0
+    · commits 走 ``pr_commits_done``（与复用判据同一份实现）
+
+    **判据必须与 ``pr_reuse_ok`` 完全一致**，不能这里看 ``files_fetched``、
+    那里看 ``pr_files_done``：老包「files 非空但没有 files_fetched 标记」会被
+    复用判据认成已抓（于是命中缓存、不再重抓），却被这里认成没抓（于是跳过
+    回填）——统计量就永远补不上，而 PR.md 承诺的是「老包就地补齐即可」。
+
+    **返回新 dict，不原地改传入对象**：复用路径传进来的 ``old`` 是
+    ``prev_prs`` 里的缓存对象，原地写字段会污染读盘缓存对象（其它引用会看到
+    被改过的值）；拷贝一份再补齐，调用方用返回值即可。
+
+    ``changed_files`` 与求和同一口径（只计 dict 项）：上游若混进脏数据，
+    计数与求和不能一个算一个不算。
+    """
+    out = dict(entry)
+    files = out.get("files")
+    if pr_files_done(out) and isinstance(files, list):
+        valid = [f for f in files if isinstance(f, dict)]
+        out["changed_files"] = len(valid)
+        out["additions"] = sum(int(f.get("additions") or 0) for f in valid)
+        out["deletions"] = sum(int(f.get("deletions") or 0) for f in valid)
+    commits_list = out.get("commits_list")
+    if pr_commits_done(out) and isinstance(commits_list, list):
+        out["commits"] = len(commits_list)
+    return out
 
 
 def map_issue(item: dict, comments: list | None = None) -> dict:
@@ -1316,11 +1492,22 @@ def map_issue(item: dict, comments: list | None = None) -> dict:
     }
 
 
-def map_commit(item: dict, files: list | None = None) -> dict:
+def map_commit(item: dict, files: list | None = None, fetched: bool = False) -> dict:
+    """把 GitHub 提交条目映射成镜像条目。
+
+    ``fetched`` 与 ``files`` 是**两个独立事实**，不能互相推导：
+      · ``files`` 是文件 diff 清单，``None`` 表示「没查过」，``[]`` 表示
+        「查过了、确实没有文件」；
+      · ``fetched`` 表示「真打过 /commits/{sha}（或分支 compare 拿到了 diff）」。
+    以前用 ``files is not None`` 反推 ``has_diff``，而 ``files`` 键又无条件写出，
+    于是「没查过」被写成 ``files: []`` + ``has_diff: true``——空数组在 JS 里是
+    truthy，查看器（gitgraph.js 的 ``!!node.files``）据此给每个 PR 提交都画上
+    「有 diff」标记，点进去却是「文件变更 (0)」。
+    """
     c = item.get("commit") or {}
     author = c.get("author") or {}
     committer = c.get("committer") or {}
-    return {
+    entry = {
         "sha": item.get("sha"),
         "html_url": item.get("html_url"),
         "message": c.get("message") or "",
@@ -1333,10 +1520,15 @@ def map_commit(item: dict, files: list | None = None) -> dict:
         "committer": slim_user(item.get("committer")),
         "parents": [p.get("sha") for p in (item.get("parents") or [])],
         "verified": (c.get("verification") or {}).get("verified"),
-        "files": files if files is not None else [],
         "stats": item.get("stats") or {},
-        "has_diff": files is not None,
+        # has_diff 只表示「真抓到过 diff」，不是「有 files 键」
+        "has_diff": bool(fetched),
     }
+    # files 键**只在真抓到 diff 时存在**：键存在 = 已有确定结果（可能是空列表），
+    # 键缺失 = 没查过。查看器与增量复用判据都按这个语义读。
+    if files is not None:
+        entry["files"] = files
+    return entry
 
 
 def map_file(f: dict) -> dict:
@@ -1406,25 +1598,39 @@ def load_previous_export(out: Path) -> dict:
 
 
 def load_asset_index(out: Path) -> dict:
-    """assets/.index.json: path -> blob sha"""
+    """assets/.index.json: path -> blob sha
+
+    读失败不抛（索引坏了不该让整轮导出失败），但**必须留痕**：旧实现静默
+    返回 {}，用户看到的是「图片全部重下」而日志里一个字都没有，无从判断
+    是索引坏了还是仓库换了。
+    """
     p = out / "assets" / ".index.json"
     try:
         if p.exists():
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
-    except Exception:
-        pass
+            log(f"  [warn] 资产索引格式异常（不是对象），本轮按空索引处理: {p}")
+    except Exception as e:
+        log(f"  [warn] 资产索引读取失败，本轮按空索引处理: {e}")
     return {}
 
 
-def save_asset_index(out: Path, index: dict) -> None:
+def save_asset_index(out: Path, index: dict) -> bool:
+    """写 assets/.index.json，成功返回 True。
+
+    写失败必须如实返回 False：索引写不进去，下一轮会把所有图片重下一遍，
+    多花几百次请求。调用方不因此改变导出流程（图片已经落盘，包是完整的），
+    但要能在日志里看到原因。
+    """
     try:
         p = out / "assets" / ".index.json"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(index, ensure_ascii=False, indent=0), encoding="utf-8")
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        log(f"  [warn] 资产索引写盘失败（下轮将重下图片）: {e}")
+        return False
 
 
 def download_repo_images(
@@ -1521,7 +1727,8 @@ def download_repo_images(
             parallel_map(_fetch_image, todo, what="图片资源", on_done=_on_image)
     finally:
         # 被中断时也要落盘：已下载的图下一轮才能命中复用，否则全部重下
-        save_asset_index(out, index)
+        if not save_asset_index(out, index):
+            _INDEX_SAVE_FAILED["n"] += 1
     log(f"  图片资源: 新下 {n_new}, 复用 {n_skip}")
     return n_new, n_skip
 
@@ -1769,46 +1976,68 @@ def resolve_attachment_aliases(repo: str, prs: list, issues: list, releases: lis
         return aliases
     log(f"  GraphQL 解析附件直链: pending={len(pending)}, prs={len(pr_need)}, issues={len(iss_need)}, releases={len(rel_need)}")
 
-    # PR：bodyHTML + issue comments bodyHTML
-    for batch in _batched([n for n in pr_need if n is not None], 8):
-        parts = [
-            f"p{n}: pullRequest(number: {int(n)}) "
-            f"{{ bodyHTML comments(first: 100) {{ nodes {{ bodyHTML }} }} }}"
-            for n in batch
-        ]
-        q = f'query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {" ".join(parts)} }} }}'
-        try:
-            obj = graphql_post(token, q)
-        except Exception as e:
-            log(f"  [warn] GraphQL PR 附件解析失败: {e}")
-            continue
-        repo_data = ((obj.get("data") or {}).get("repository") or {})
-        for n in batch:
-            node = repo_data.get(f"p{n}") or {}
-            htmls = [node.get("bodyHTML") or ""]
-            for c in ((node.get("comments") or {}).get("nodes") or []):
-                htmls.append(c.get("bodyHTML") or "")
-            map_html_to_aliases(htmls, pending, aliases)
+    def _comment_htmls(kind: str, ids: list) -> None:
+        """按 kind 拉 bodyHTML + 评论 bodyHTML，最多两页（100 + 100）。
 
-    for batch in _batched([n for n in iss_need if n is not None], 8):
-        parts = [
-            f"i{n}: issue(number: {int(n)}) "
-            f"{{ bodyHTML comments(first: 100) {{ nodes {{ bodyHTML }} }} }}"
-            for n in batch
-        ]
-        q = f'query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {" ".join(parts)} }} }}'
-        try:
-            obj = graphql_post(token, q)
-        except Exception as e:
-            log(f"  [warn] GraphQL Issue 附件解析失败: {e}")
-            continue
-        repo_data = ((obj.get("data") or {}).get("repository") or {})
-        for n in batch:
-            node = repo_data.get(f"i{n}") or {}
-            htmls = [node.get("bodyHTML") or ""]
-            for c in ((node.get("comments") or {}).get("nodes") or []):
-                htmls.append(c.get("bodyHTML") or "")
-            map_html_to_aliases(htmls, pending, aliases)
+        旧实现只取 `comments(first: 100)`，第 101 条往后的附件永远解析不到：
+        那些图片在私有库里是 404 直链，解析不到就等于裂图，而日志只说
+        「仍未解析 N」——用户完全不知道是被 100 条截断的。翻到第二页能把
+        绝大多数长讨论盖住；两页仍是上限，超出部分会在日志里如实说明。
+        """
+        alias_pre = "p" if kind == "pullRequest" else "i"
+        node_key = "pullRequest" if kind == "pullRequest" else "issue"
+        for batch in _batched([n for n in ids if n is not None], 8):
+            cursors: dict = {}
+            still_more: set = set()   # 第二页仍 hasNextPage 的编号
+            for page in (1, 2):
+                parts = []
+                for n in batch:
+                    after = cursors.get(n)
+                    if page > 1 and not after:
+                        continue   # 第一页已经到底，不用再问
+                    after_arg = f', after: {json.dumps(after)}' if after else ""
+                    parts.append(
+                        f"{alias_pre}{n}: {node_key}(number: {int(n)}) "
+                        f"{{ bodyHTML comments(first: 100{after_arg}) "
+                        f"{{ pageInfo {{ hasNextPage endCursor }} nodes {{ bodyHTML }} }} }}"
+                    )
+                if not parts:
+                    break
+                q = (f'query {{ repository(owner: {json.dumps(owner)}, '
+                     f'name: {json.dumps(name)}) {{ {" ".join(parts)} }} }}')
+                try:
+                    obj = graphql_post(token, q)
+                except Exception as e:
+                    log(f"  [warn] GraphQL {node_key} 附件解析失败: {e}")
+                    break
+                repo_data = ((obj.get("data") or {}).get("repository") or {})
+                for n in batch:
+                    node = repo_data.get(f"{alias_pre}{n}") or {}
+                    htmls = [node.get("bodyHTML") or ""]
+                    comments = node.get("comments") or {}
+                    for c in (comments.get("nodes") or []):
+                        htmls.append(c.get("bodyHTML") or "")
+                    map_html_to_aliases(htmls, pending, aliases)
+                    info = comments.get("pageInfo") or {}
+                    has_next = bool(info.get("hasNextPage") and info.get("endCursor"))
+                    if page == 1 and has_next:
+                        cursors[n] = info["endCursor"]
+                    else:
+                        cursors.pop(n, None)
+                        if page == 2 and has_next:
+                            still_more.add(n)
+                if page == 1 and cursors:
+                    log(f"  GraphQL {node_key} 评论超过 100 条，翻第二页: {len(cursors)} 个")
+                if not cursors:
+                    break
+            if still_more:
+                # 两页都满了，说明还有没解析到的评论——必须说出来，
+                # 否则用户只会看到「仍未解析 N」却不知道是被上限截断的。
+                log(f"  [warn] GraphQL {node_key} 评论超过 200 条，"
+                    f"其余附件未解析: {len(still_more)} 个")
+
+    _comment_htmls("pullRequest", pr_need)
+    _comment_htmls("issue", iss_need)
 
     if rel_need:
         q = (
@@ -2120,7 +2349,8 @@ def download_body_images(
 
     finally:
         # 被中断时也要落盘：已下载的正文图下一轮才能命中复用
-        save_asset_index(out, index)
+        if not save_asset_index(out, index):
+            _INDEX_SAVE_FAILED["n"] += 1
     log(f"  正文图片: 新下 {n_new}, 复用 {n_skip}, 失败/跳过 {n_fail}, 映射 {len(image_map)}")
     return image_map, n_new, n_skip, n_fail
 
@@ -2234,6 +2464,9 @@ def write_hub_root(
       - 同版本重跑导出：不碰它们，用户手工改过的入口页得以保留；
       - viewer/hub/ 升级后改了 ``HUB_ASSET_VERSION``：自动覆盖成新版；
       - 老目录没有戳：视为过旧，直接升到当前版本。
+    * 同版本但**目标文件缺失**（用户误删 / 拷包漏文件）：只补缺的那几个，
+      不整块重铺——入口页可能被用户改过，补一个 css 不该把改动冲掉。
+      版本戳在这种情况不重写（版本没变）。
     * ``repos.js`` 与版本无关，永远走「读旧 → 追加 → 原子替换」。
     * ``folder`` 是项目文件夹在根目录下的相对名（可含子目录，用 / 分隔）。
     """
@@ -2242,11 +2475,26 @@ def write_hub_root(
     want = HUB_ASSET_VERSION if asset_version is None else int(asset_version)
 
     current = read_hub_version(hub_root).get("version")
-    need_assets = not isinstance(current, int) or current != want
+    need_all = not isinstance(current, int) or current != want
 
-    # 1) 入口页与静态资源：版本不符才覆盖（清单只有 HUB_VIEWER_FILES 一处）
-    if need_assets:
+    # 版本戳只说明「上次铺过」，不说明「现在还齐」。用户手滑删掉 _hub/hub.js、
+    # 或者拷贝时漏了一个文件，版本号仍然相符，旧逻辑就再也不补——总览页直接
+    # 白屏或没样式，而导出日志一切正常。这里额外校验每个目标文件是否真的在。
+    #
+    # 注意补的**只是缺的那几个**：同版本下用户可能手改过入口页，整块重铺会
+    # 把他的改动冲掉（「同版本不碰入口页」这条承诺不能被一次补文件推翻）。
+    missing: list[str] = []
+    if not need_all:
+        missing = [d for _s, d in HUB_VIEWER_FILES if not (hub_root / d).is_file()]
+        if missing:
+            log(f"  [warn] 总览静态资源缺失，重新铺开: {', '.join(missing)}")
+
+    # 1) 入口页与静态资源：版本不符写全部，版本相符但缺文件只补缺的
+    #    （清单只有 HUB_VIEWER_FILES 一处）
+    if need_all or missing:
         for src_rel, dst_rel in HUB_VIEWER_FILES:
+            if not need_all and dst_rel not in missing:
+                continue
             src = viewer_src / src_rel
             if not src.exists():
                 raise FileNotFoundError(f"缺少 viewer 文件: {src}")
@@ -2254,34 +2502,35 @@ def write_hub_root(
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(src.read_bytes())
 
-        # 2) 升到新布局后清理旧 hub/ 目录（旧版把静态资源放在这里）。
-        #    只删我们自己生成的那几个文件名，不整目录递归删除——
-        #    万一用户往 hub/ 里放过自己的东西，不能连带删掉。
-        old_dir = hub_root / "hub"
-        legacy = ("hub.css", "hub.js", "app.css")
-        if old_dir.is_dir():
-            for name in legacy:
-                f = old_dir / name
-                if f.is_file():
-                    try:
-                        f.unlink()
-                    except OSError:
-                        pass
-            try:
-                old_dir.rmdir()   # 只有空目录才会成功
-            except OSError:
-                pass
+        if need_all:
+            # 2) 升到新布局后清理旧 hub/ 目录（旧版把静态资源放在这里）。
+            #    只删我们自己生成的那几个文件名，不整目录递归删除——
+            #    万一用户往 hub/ 里放过自己的东西，不能连带删掉。
+            old_dir = hub_root / "hub"
+            legacy = ("hub.css", "hub.js", "app.css")
+            if old_dir.is_dir():
+                for name in legacy:
+                    f = old_dir / name
+                    if f.is_file():
+                        try:
+                            f.unlink()
+                        except OSError:
+                            pass
+                try:
+                    old_dir.rmdir()   # 只有空目录才会成功
+                except OSError:
+                    pass
 
-        # 3) 原子写版本戳
-        stamp = hub_root / HUB_DIR / "version.json"
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        tmp = stamp.with_name("version.json.tmp")
-        tmp.write_text(
-            json.dumps({"version": want, "files": [d for _s, d in HUB_VIEWER_FILES]},
-                       ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, stamp)
+            # 3) 原子写版本戳
+            stamp = hub_root / HUB_DIR / "version.json"
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = stamp.with_name("version.json.tmp")
+            tmp.write_text(
+                json.dumps({"version": want, "files": [d for _s, d in HUB_VIEWER_FILES]},
+                           ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, stamp)
 
     # 4) 清单：读旧 → 追加（已存在则不重复）→ 原子替换
     repos_path = hub_root / "repos.js"
@@ -2406,6 +2655,70 @@ def comment_reuse_ok(kind: str, old: dict | None) -> bool:
     return bool(old.get("comments_fetched"))
 
 
+def pr_files_done(old: dict | None) -> bool:
+    """PR 的文件 diff 是否**确实**在手里。
+
+    只看 ``files_fetched`` 会永不自愈：标记一旦落盘就是 True，之后无论
+    ``files`` 被清空（早期版本 bug、手工改包、中断在写盘中间）还是本来就
+    没写进去，判据都照样命中，那一轮就永远不再重抓。
+
+    真实的 PR 不可能「改了 0 个文件」——GitHub 的 PR 至少有一个变更文件
+    （空 PR 无法创建）。所以 ``files`` 为空一律判「没抓到」，本轮重抓一次。
+    代价是极少数被上游回滚成空 diff 的 PR 每轮多 3 个请求，可接受。
+    """
+    return bool(isinstance(old, dict) and old.get("files"))
+
+
+def release_compare_reuse_ok(old: dict | None, rel: dict, cur_head_sha: str | None,
+                             incremental: bool) -> bool:
+    """上轮的 release compare 能否直接复用（唯一实现，单测直接覆盖）。
+
+    四个条件都必须成立：增量模式、上轮确实算过 compare、``published_at`` 未变、
+    **head_sha 判据两边信息量对等**。
+
+    最后一条是关键，也是本函数存在的理由：旧实现要求 ``cur_head_sha is not None``
+    ——只要本轮拿不到 tag 指向的 sha 就强制重拉。而 ``cur_head_sha`` 来自
+    ``tag_sha``，后者只覆盖 ``--max-tags`` 窗口内的 tag；release 的 tag 落在
+    窗口外、或 tag 已被删除时**恒为 None**，于是那些 release 每一轮都重拉
+    compare（每个 1~2 个请求），不是 PR.md 早先写的「一次性代价」。
+
+    正确口径是「未知对未知可以复用」：
+
+    · 本轮有 sha、上轮也有 → 必须相等（tag 被强推移动过就要重拉）；
+    · 本轮有 sha、上轮没有 → 信息量变好了，重拉一次补齐（老包一次性代价）；
+    · 本轮没有 sha → 无论如何都拿不到更好的结果，重拉是纯浪费，允许复用。
+    """
+    if not (incremental and isinstance(old, dict) and old.get("compare") is not None):
+        return False
+    if old.get("published_at") != rel.get("published_at"):
+        return False
+    old_head_sha = (old.get("compare") or {}).get("head_sha")
+    if cur_head_sha is None:
+        return True
+    return old_head_sha == cur_head_sha
+
+
+def pr_commits_done(old: dict | None) -> bool:
+    """PR 的提交列表是否**确实**在手里。
+
+    与 ``pr_files_done`` 同风格，但语义不同：PR 确实可能「只有 1 个提交」，
+    却不可能「0 个提交」——所以「空列表」同样判「没抓到」。区分方式是
+    ``pr_commits_fetched`` 标记：**有标记就信标记**（抓到 0 条也算已确认，
+    与 comments 同口径），没标记的老包退回「列表非空即已抓」（旧版本从不
+    写该标记，但确实写过 commits_list）。
+
+    为什么需要这个判据：``pr_reuse_ok`` 此前只看 files + comments。PR commits
+    抓取失败（``pr_commits=[]``、标记 False）的条目，只要 ``updated_at`` 没变
+    就整条复用，``commits_list`` 永远是空、且没有任何提示——正是「失败 ≠ 空
+    结果」禁止的那种固化。
+    """
+    if not isinstance(old, dict):
+        return False
+    if "pr_commits_fetched" in old:
+        return bool(old.get("pr_commits_fetched"))
+    return bool(old.get("commits_list"))
+
+
 def pr_reuse_ok(old: dict | None, pr: dict, incremental: bool, skip_details: bool) -> bool:
     """整个 PR 条目能否整条复用（详情 + 评论都确认过、且 updated_at 未变）。"""
     return bool(
@@ -2413,7 +2726,8 @@ def pr_reuse_ok(old: dict | None, pr: dict, incremental: bool, skip_details: boo
         and not skip_details
         and isinstance(old, dict)
         and old.get("updated_at") == pr.get("updated_at")
-        and (old.get("files_fetched") or old.get("files"))
+        and pr_files_done(old)
+        and pr_commits_done(old)
         and comment_reuse_ok("pr", old)
     )
 
@@ -2474,8 +2788,8 @@ def build_commit_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: 
     """
     sha = c.get("sha")
     # 命中缓存且不需要补 diff → **原样返回旧对象**。
-    # 这一条必须保留旧语义：重建会走 map_commit()，而它把 files 默认成 []，
-    # 会让「有 diff 但文件列表恰好为空」的条目被改写成「没抓过」。
+    # 这一条必须保留旧语义：重建会丢掉旧条目上「已有确定结果」的痕迹，
+    # 让「有 diff 但文件列表恰好为空」被改写成「没抓过」。
     if not needs_fetch and old is not None and not commit_needs_diff(old, skip_details):
         return old
     files = []
@@ -2489,7 +2803,7 @@ def build_commit_entry(c: dict, old: dict | None, fetched_payload, needs_fetch: 
         stats = old.get("stats") or {}
     c2 = dict(c)
     c2["stats"] = stats
-    entry = map_commit(c2, files if fetched else [])
+    entry = map_commit(c2, files if fetched else None, fetched=fetched)
     entry["has_diff"] = bool(fetched) or has_diff_done(old)
     if not fetched and old:
         if old.get("files") is not None:
@@ -2776,21 +3090,21 @@ def export(args) -> Path:
     # 甚至 base == head 自比（total_commits=0、无文件差异）。这里改为按 tag_name 定位。
     tag_names = [t.get("name") for t in tags if t.get("name")]
     tag_pos = {name: idx for idx, name in enumerate(tag_names)}
+    # tag 名 → 它当前指向的 commit sha。用于判断「tag 被移动过没有」：
+    # 强制推送会把 tag 指到别的提交，此时 published_at 一个字都不变，
+    # 旧判据会一直复用那份早已过期的 compare（版本对比永远显示旧差异）。
+    tag_sha = {t.get("name"): t.get("sha") for t in tags if t.get("name")}
     for i, rel in enumerate(releases):
         check_cancel()
         tag = rel.get("tag_name")
         old = prev_releases.get(tag)
+        cur_head_sha = tag_sha.get(tag)
         # 从 body 里抽 #123 关联 PR。这一步只依赖 body（每轮都会重新拉到），
         # 与 compare 的缓存命中无关，因此必须放在复用判断之前无条件执行：
         # 否则命中缓存时 related_pr_nums 缺失，回填段会把 related_prs 覆盖成 []。
         body = rel.get("body") or ""
         rel["related_pr_nums"] = sorted({int(x) for x in re.findall(r"#(\d+)", body)})
-        if (
-            incremental
-            and old
-            and old.get("compare") is not None
-            and old.get("published_at") == rel.get("published_at")
-        ):
+        if release_compare_reuse_ok(old, rel, cur_head_sha, incremental):
             rel["compare"] = old["compare"]
             progress("Release 对比", i + 1, len(releases), f"{tag}（缓存）")
             continue
@@ -2803,7 +3117,8 @@ def export(args) -> Path:
             base = tag_names[i + 1] if i + 1 < len(tag_names) else None
         if base == tag:
             base = None   # 防御：绝不与自身对比
-        compare = {"base": base, "head": tag, "commits": [], "files": [], "total_commits": 0, "truncated": False}
+        compare = {"base": base, "head": tag, "head_sha": cur_head_sha,
+                   "commits": [], "files": [], "total_commits": 0, "truncated": False}
         if base and not args.skip_details:
             try:
                 cmp_url = f"{API}/repos/{repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(tag)}"
@@ -2825,7 +3140,12 @@ def export(args) -> Path:
                     }
                     for c in c_commits[:RELEASE_COMPARE_MAX_COMMITS]
                 ]
-                compare["files"] = [map_file(f) for f in (raw_cmp.get("files") or [])[:200]]
+                # 裁剪了就必须说：否则用户看到 100 条提交，以为这个版本就这么多，
+                # 而 total_commits 明明写着 400，两处数字打架又都不解释。
+                compare["truncated"] = len(c_commits) > RELEASE_COMPARE_MAX_COMMITS
+                raw_files = raw_cmp.get("files") or []
+                compare["files"] = [map_file(f) for f in raw_files[:RELEASE_COMPARE_MAX_FILES]]
+                compare["files_truncated"] = len(raw_files) > RELEASE_COMPARE_MAX_FILES
                 compare["ahead_by"] = raw_cmp.get("ahead_by")
                 compare["behind_by"] = raw_cmp.get("behind_by")
                 compare["status"] = raw_cmp.get("status")
@@ -2969,7 +3289,9 @@ def export(args) -> Path:
             progress("PR 详情", i, len(raw_prs), f"#{num} {str(pr.get('title') or '')[:40]}")
         # 复用判据见 comment_reuse_ok / pr_reuse_ok（唯一实现，单测直接覆盖）
         if pr_reuse_ok(old, pr, incremental, args.skip_details):
-            prs.append(old)
+            # 复用也要回填：老包的四个统计量是 0（旧 map_pr 写死），
+            # files[] / commits_list 其实都在，就地补齐即可，不必重拉一轮。
+            prs.append(backfill_pr_stats(old))
             n_pr_reuse += 1
             continue
         files = []
@@ -2977,6 +3299,12 @@ def export(args) -> Path:
         pr_commits = []
         files_fetched = False
         pr_comments_fetched = False
+        pr_commits_fetched = False
+        # 三处 paginate 的原始返回值：截断事实只能从 Paginated 标记读，
+        # 统一交给 pr_truncation_flags() 推导（唯一实现，单测直接覆盖）
+        raw_files = None
+        raw_pc = None
+        raw_c = None
         if not args.skip_details:
             try:
                 raw_files = paginate(f"{API}/repos/{repo}/pulls/{num}/files", token, 300, f"pr#{num} files")
@@ -2986,7 +3314,14 @@ def export(args) -> Path:
                 log(f"  [warn] PR#{num} files 失败: {e}")
             try:
                 raw_pc = paginate(f"{API}/repos/{repo}/pulls/{num}/commits", token, 100, f"pr#{num} commits")
-                pr_commits = [map_commit(c, []) for c in raw_pc]
+                # /pulls/{n}/commits 从不返回文件 diff，这里既没传 files 也没传
+                # fetched → 结果不带 files 键、has_diff 为 False（未知），
+                # 而不是以前那样伪造一个「抓到了 0 个文件」。
+                pr_commits = [map_commit(c) for c in raw_pc]
+                # 与 files / comments 同口径：抓到了（哪怕 0 条）就是「已确认」，
+                # 不能用 `bool(pr_commits)` 代替——那会让「PR 只有 0 条提交」的
+                # 条目每轮都重拉，且永远写不出「已抓」的标记。
+                pr_commits_fetched = True
             except Exception as e:
                 log(f"  [warn] PR#{num} commits 失败: {e}")
             # PR 对话评论**无条件抓一次**。
@@ -3018,17 +3353,29 @@ def export(args) -> Path:
         entry["commits_list"] = pr_commits
         # 成功标记：与 files 内容解耦，保证「抓到空结果」与「没抓到」可区分
         entry["files_fetched"] = files_fetched
+        # PR 提交条数的成功标记：与 files_fetched / pr_comments_fetched 同口径，
+        # 抓到了（含 0 条）就是 True。用 `bool(pr_commits)` 会把「0 条」当成
+        # 「没抓过」，那条 PR 每轮重拉且永远写不出标记（与 pr_commits_done 打架）。
+        entry["pr_commits_fetched"] = pr_commits_fetched
         # PR 评论**必须用独立键**，不能沿用 comments_fetched：
         # 旧实现那个恒假闸门给所有 PR 写过假的 comments_fetched=true，
         # 键名相同就永远命中复用、永远不重抓。换键后旧包等价于「从来没有标记」，
         # 本轮必然重抓一次，自愈。检查侧也只认这个新键（见 fullcheck.py）。
         entry["pr_comments_fetched"] = pr_comments_fetched
         entry.pop("comments_fetched", None)   # 顺手清掉旧键，避免两个键并存误导后人
+        # 三处截断标记：唯一实现在 pr_truncation_flags()（判据只认 paginate
+        # 的 Paginated.truncated，禁止按 len() >= 上限 重算，那会假阳性）。
+        entry.update(pr_truncation_flags(
+            files_fetched, raw_files, pr_comments_fetched, raw_c, raw_pc))
         # 列表接口没有 comments 字段，以实际抓取结果为准回写。
-        # 只有「抓全了」才写：paginate 上限 200，正好 200 说明被截断，
-        # 此时写 len() 反而会把真实条数改小。
-        if pr_comments_fetched and len(comments) < 200:
+        # 只有「抓全了」才写：被截断时写 len() 反而会把真实条数改小。
+        if pr_comments_fetched and not entry["comments_truncated"]:
             entry["comments"] = len(comments)
+        # 截断与「条数已知」是两件事：被截断时条数写不进去（怕写小），
+        # 但用户至少该知道「这个 PR 的对话被截断了」。查看器据此显示 200+。
+        # 判据见 pr_truncation_flags()：只认 paginate 的 truncated，不按 len() 重算。
+        # 统计量回填必须排在 commits_list 落定之后，否则拿不到提交条数
+        entry = backfill_pr_stats(entry)
         prs.append(entry)
     prs.sort(key=lambda p: (p.get("number") or 0), reverse=True)
     log(f"  PRs: {len(prs)}（详情新拉 {n_pr_fetch}, 缓存复用 {n_pr_reuse}）")
@@ -3074,7 +3421,14 @@ def export(args) -> Path:
     n_i_fetch = 0
     # 进度分母用「过滤后的条目数」：paginate_skipping 已剔除 PR，
     # 这里再滤一次只作防御（保持行为与旧版一致），不应让分母把 PR 算进去。
-    raw_issues_all = [it for it in raw_issues_all if not it.get("pull_request")]
+    # **必须用 rewrap_paginated 重建**：Paginated 是 list 子类，列表推导会把它
+    # 降级成普通 list，而 meta["paginate_truncated"]["issues"] 靠
+    # getattr(..., "truncated", False) 取值 —— 直接重绑会让该标记恒为 False
+    # （「撞上 --max-issues 上限」永远报不出来，正是本 PR 要消灭的静默）。
+    raw_issues_all = rewrap_paginated(
+        [it for it in raw_issues_all if not it.get("pull_request")],
+        raw_issues_all,
+    )
     progress("Issues", 0, len(raw_issues_all), "开始")
     t_issue = make_throttle(1)
     for i, item in enumerate(raw_issues_all, 1):
@@ -3104,6 +3458,7 @@ def export(args) -> Path:
             continue
         comments = []
         comments_fetched = False
+        raw_c = None
         if (item.get("comments") or 0) > 0:
             if not args.skip_details:
                 try:
@@ -3126,6 +3481,12 @@ def export(args) -> Path:
             comments_fetched = True
         entry_issue = map_issue(item, comments)
         entry_issue["comments_fetched"] = comments_fetched
+        # Issue 侧两手都看：分页标记（Paginated.truncated，撞 200 上限）+ 上游
+        # 给的评论总数（总数 > 本地抓到的条数也是被 200 上限截断）。PR 侧只看
+        # 分页标记——/pulls/{n}/comments 的列表接口没有可靠的计数可比。
+        entry_issue["comments_truncated"] = issue_comments_truncated(
+            comments_fetched, raw_c, item.get("comments"), len(comments)
+        )
         issues.append(entry_issue)
         # 继承缓存里的 closed_by_pr（避免每次重查 timeline）
         if incremental and old and "closed_by_pr" in old:
@@ -3258,6 +3619,7 @@ def export(args) -> Path:
     text_count = 0     # 本轮**新下载**的文本数（仅用于日志 / file_stats）
     text_done = 0      # 本轮**已处理**的文本数（成功 / 失败 / 复用都计入，作为进度分子）
     text_reuse = 0
+    text_failed = 0    # 抓取失败的文本数（与「主动跳过」分开记）
     skipped = 0
     # --- 文件内容（并行） ---
     #
@@ -3319,13 +3681,17 @@ def export(args) -> Path:
 
         def _on_text(_idx, t, raw):
             path = t.get("path") or ""
-            nonlocal text_done, text_count, skipped
+            nonlocal text_done, text_count, text_failed
             if raw is not None:
                 text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
                 fetched_text[path] = text
                 text_count += 1
             else:
-                skipped += 1
+                # 「抓失败」与「主动跳过」是两件事：前者是缺陷、后者是用户的
+                # 选择。旧实现把两者记进同一个 skipped，导出报告里看不出
+                # 「有 12 个文件没下下来」和「用户没开 --include-contents」的
+                # 区别，失败被静默吞掉。
+                text_failed += 1
             # 失败也计入进度分子：否则该阶段（权重最高）会零上报、进度条停住
             text_done += 1
             if t_text("文件内容", text_done, len(text_targets)):
@@ -3336,7 +3702,7 @@ def export(args) -> Path:
                      on_done=_on_text)
         contents.update(fetched_text)
 
-    # 3) 统计被跳过的（二进制 / 超上限）
+    # 3) 统计被跳过的（二进制 / 超上限 / 未开 --include-contents）
     for t in tree_kept:
         path = t.get("path") or ""
         if t.get("type") != "blob":
@@ -3346,13 +3712,18 @@ def export(args) -> Path:
             skipped += 1
 
     files_meta.sort(key=lambda x: x["path"])
-    log(f"  文件树: {len(files_meta)} 项, 新下文本 {text_count}, 缓存复用 {text_reuse}, 跳过 {skipped}, truncated={truncated}")
+    log(f"  文件树: {len(files_meta)} 项, 新下文本 {text_count}, 缓存复用 {text_reuse}, "
+        f"跳过 {skipped}, 失败 {text_failed}, truncated={truncated}")
 
     meta["file_stats"] = {
         "total": len(files_meta),
         "contents": text_count,
         "contents_reused": text_reuse,
-        "skipped": skipped,
+        # skipped 保留为「失败 + 主动跳过」的和，老消费方语义不变；
+        # 新增两项把两者分开，报告里能区分「没开选项」与「下载失败」。
+        "skipped": skipped + text_failed,
+        "contents_skipped": skipped,
+        "contents_failed": text_failed,
         "tree_truncated": truncated,
         # branches 段稍后填充；先给默认值，保证 --no-branches 时字段仍存在
         "branches": 0,
@@ -3360,6 +3731,32 @@ def export(args) -> Path:
         "branches_reused": 0,
         "branches_stale": False,
     }
+    # 五个顶层列表的「是否撞上 --max-* 上限」标记。
+    # 以前 paginate 切片后什么也不说，用户拿到 80 个 PR 完全看不出
+    # 上游其实有 400 个。这里只登记事实，不参与任何判定（检查侧另行处理）。
+    meta["paginate_truncated"] = {
+        "prs": bool(getattr(raw_prs, "truncated", False)),
+        "issues": bool(getattr(raw_issues_all, "truncated", False)),
+        "tags": bool(getattr(raw_tags, "truncated", False)),
+        "releases": bool(getattr(raw_releases, "truncated", False)),
+        "commits": bool(getattr(raw_commits, "truncated", False)),
+    }
+    if any(meta["paginate_truncated"].values()):
+        _t = [k for k, v in meta["paginate_truncated"].items() if v]
+        log(f"  [warn] 以下列表已达 --max-* 上限，可能还有更多: {', '.join(_t)}")
+    # 与截断标记并列，但成因完全不同：capped 表示「翻到了 10000 条保护上限」，
+    # 与 --max-* 无关（无限模式下也会发生）。以前它只打一行 [warn]，meta 里
+    # 查不到，事后无法判断「这个包到底是不是被 10000 条截断过」。
+    meta["paginate_capped"] = {
+        "prs": bool(getattr(raw_prs, "capped", False)),
+        "issues": bool(getattr(raw_issues_all, "capped", False)),
+        "tags": bool(getattr(raw_tags, "capped", False)),
+        "releases": bool(getattr(raw_releases, "capped", False)),
+        "commits": bool(getattr(raw_commits, "capped", False)),
+    }
+    if any(meta["paginate_capped"].values()):
+        _c = [k for k, v in meta["paginate_capped"].items() if v]
+        log(f"  [warn] 以下列表已达 10000 条保护上限，数据被硬截断: {', '.join(_c)}")
 
     # --- download images (增量按 blob sha) + 正文外链图片 ---
     tree_image_paths = [
@@ -3427,6 +3824,10 @@ def export(args) -> Path:
             None,
             out,
         )
+
+    # 资产索引写盘失败次数（0 = 正常）。非 0 表示下一轮会把已下的图重下一遍，
+    # 代价是几百次请求；日志里只有一行 [warn]，不落到 meta 就查不到。
+    meta["file_stats"]["index_save_failed"] = _INDEX_SAVE_FAILED["n"]
 
     # --- branches（清单 + 头部提交摘要 + 与默认分支的对比） ---
     # 只读镜像语义：分支列表是「快照」，上游删掉的分支本包不再保留（与 commit 的无限累积相反）。

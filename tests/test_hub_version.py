@@ -98,6 +98,32 @@ class HubVersionStampTest(unittest.TestCase):
         leftovers = [p.name for p in (self.root / ex.HUB_DIR).iterdir() if p.name.endswith(".tmp")]
         self.assertEqual(leftovers, [])
 
+    def test_missing_asset_under_same_version_is_relaid(self):
+        """版本号相符但资源被删：必须补回，不能因为戳没变就永远不补。"""
+        ex.write_hub_root(self.root, self.viewer, "RepoA")
+        victim = self.root / ex.HUB_DIR / "hub.css"
+        self.assertTrue(victim.exists())
+        victim.unlink()
+        ex.write_hub_root(self.root, self.viewer, "RepoA")
+        self.assertTrue(victim.exists(), "版本戳相符但资源缺失时必须重新铺开")
+
+    def test_missing_asset_does_not_touch_entry_page(self):
+        """补资源时入口页仍不该被覆盖（用户的改动要留住）。"""
+        ex.write_hub_root(self.root, self.viewer, "RepoA")
+        idx = self.root / "index.html"
+        idx.write_text("USER EDIT", encoding="utf-8")
+        (self.root / ex.HUB_DIR / "hub.js").unlink()
+        ex.write_hub_root(self.root, self.viewer, "RepoA")
+        self.assertEqual(idx.read_text(encoding="utf-8"), "USER EDIT")
+
+    def test_all_assets_present_keeps_mtime(self):
+        """资源齐全且版本相符：一个字节都不该重写。"""
+        ex.write_hub_root(self.root, self.viewer, "RepoA")
+        target = self.root / ex.HUB_DIR / "hub.css"
+        before = target.stat().st_mtime_ns
+        ex.write_hub_root(self.root, self.viewer, "RepoA")
+        self.assertEqual(target.stat().st_mtime_ns, before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
